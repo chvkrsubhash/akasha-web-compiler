@@ -1,0 +1,1 @@
+# Akasha uses pure Python standard library for compiler & runtime
