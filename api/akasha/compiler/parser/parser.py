@@ -20,7 +20,8 @@ Grammar summary (see language_spec.md for full EBNF):
 
 from __future__ import annotations
 from typing import Optional
-from ..lexer.token import Token, TokenKind
+import re
+from ..lexer.token import Token, TokenKind, KEYWORDS
 from ..ast_nodes.nodes import (
     Program, Block, Node,
     # Literals
@@ -36,10 +37,12 @@ from ..ast_nodes.nodes import (
     LoopStmt, BreakStmt, ContinueStmt, MatchStmt, MatchArm,
     ImportStmt, ExportStmt, StructDecl, EnumDecl, TraitDecl,
     ImplBlock, UnsafeBlock,
+    # v0.2
+    FormattedValue, FieldAssignment, AugAssign, DestructureDecl,
+    TryStmt, ThrowStmt, Wildcard, VariantPattern,
     # Type
     TypeAnnotation,
 )
-import re
 
 
 class ParseError(Exception):
@@ -47,12 +50,33 @@ class ParseError(Exception):
 
     def __init__(self, message: str, token: Token, suggestion: str = "") -> None:
         self.token      = token
+        self.line       = token.line
+        self.col        = token.col
+        self.message    = message
         self.suggestion = suggestion
         hint = f"\n  Hint: {suggestion}" if suggestion else ""
         super().__init__(
             f"\nParse Error at line {token.line}, col {token.col}:\n"
             f"  {message} (got {token.kind.name} {token.value!r}){hint}\n"
         )
+
+
+MAX_NESTING = 48      # blocks and brackets inside each other
+
+_AUG_OPS = {
+    TokenKind.PLUS_EQ: "+", TokenKind.MINUS_EQ: "-", TokenKind.STAR_EQ: "*",
+    TokenKind.SLASH_EQ: "/", TokenKind.PERCENT_EQ: "%",
+}
+
+# Tokens that always begin a statement. Error recovery restarts at one of these.
+_STATEMENT_STARTS = frozenset({
+    TokenKind.VILUVA, TokenKind.STHIRAM, TokenKind.RAHASYAM, TokenKind.KARYAM,
+    TokenKind.PHALITHAM, TokenKind.OKAVELA, TokenKind.ALAA, TokenKind.PRATHI,
+    TokenKind.LOOP, TokenKind.TIRUGU, TokenKind.DIGUMATHI, TokenKind.EGUMATHI,
+    TokenKind.RACHANA, TokenKind.VISHAYAM, TokenKind.NERPU, TokenKind.PRAYATHNINCHU,
+})
+
+_FORMAT_SPEC = re.compile(r"[<>^]?0?\d{0,3},?(\.\d{1,2})?[fdxXb%e]?")
 
 
 class Parser:
@@ -67,6 +91,8 @@ class Parser:
     def __init__(self, tokens: list[Token]) -> None:
         self._tokens  = tokens
         self._pos     = 0
+        self._group   = 0       # > 0 inside ( ) or [ ], where newlines mean nothing
+        self._nesting = 0
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -77,6 +103,58 @@ class Parser:
             if stmt is not None:
                 body.append(stmt)
         return Program(body=body, line=1, col=1)
+
+    def parse_all_errors(self, limit: int = 20) -> tuple[Program, list[ParseError]]:
+        """Parse for an editor: keep going after a mistake and report each one."""
+        body: list[Node] = []
+        errors: list[ParseError] = []
+        while not self._at_end() and len(errors) < limit:
+            start = self._pos
+            try:
+                stmt = self._parse_statement()
+                if stmt is not None:
+                    body.append(stmt)
+            except ParseError as e:
+                errors.append(e)
+                self._group = self._nesting = 0
+                self._recover(start)
+        return Program(body=body, line=1, col=1), errors
+
+    def _recover(self, start: int) -> None:
+        """Skip to the next top-level statement after the one that failed."""
+        failed_at = max(self._pos, start + 1)
+        self._pos, depth = start, 0
+        while not self._at_end():
+            tok = self._peek()
+            if self._pos >= failed_at and depth <= 0 and tok.kind in _STATEMENT_STARTS \
+                    and self._on_new_line():
+                return
+            if tok.kind == TokenKind.LBRACE:
+                depth += 1
+            elif tok.kind == TokenKind.RBRACE:
+                depth -= 1
+            self._pos += 1
+
+    # ── Lines ─────────────────────────────────────────────────────────────────
+
+    def _on_new_line(self) -> bool:
+        """True when the next token starts on a later line than the previous one ended."""
+        if self._pos == 0:
+            return True
+        return self._peek().line > self._tokens[self._pos - 1].end_line
+
+    def _continues(self) -> bool:
+        """Can the next token carry on the current expression?"""
+        return self._group > 0 or not self._on_new_line()
+
+    def _enter(self) -> None:
+        self._nesting += 1
+        if self._nesting > MAX_NESTING:
+            raise ParseError("This code is nested too deeply", self._peek(),
+                             "Move the inner part into its own karyam")
+
+    def _leave(self) -> None:
+        self._nesting -= 1
 
     # ── Token navigation ──────────────────────────────────────────────────────
 
@@ -126,6 +204,17 @@ class Parser:
 
         kind = tok.kind
 
+        if kind == TokenKind.SEMICOLON:
+            self._advance()
+            return None
+        if kind == TokenKind.PRAYATHNINCHU:
+            return self._parse_try()
+        if kind == TokenKind.TAPPU:
+            self._advance()
+            if self._on_new_line() or self._check(TokenKind.RBRACE):
+                raise ParseError("Expected a value after 'tappu'", self._peek(),
+                                 'e.g. tappu "File is empty"')
+            return ThrowStmt(value=self._parse_expression(), line=line, col=col)
         if kind == TokenKind.VILUVA:
             return self._parse_var_decl()
         if kind == TokenKind.STHIRAM:
@@ -168,7 +257,7 @@ class Parser:
             return self._parse_enum_decl()
         if kind == TokenKind.NERPU:
             return self._parse_trait_decl()
-        if kind == TokenKind.ADUGU:
+        if kind == TokenKind.ADUGU and self._peek(1).kind != TokenKind.LPAREN:
             return self._parse_impl_block()
         if kind == TokenKind.ASURA:
             return self._parse_unsafe_block()
@@ -187,6 +276,13 @@ class Parser:
         mutable = True
         # optional 'maarpu' (explicit mutable)
         self._match(TokenKind.MAARPU)
+        if self._peek(1).kind == TokenKind.COMMA:
+            names = [self._expect(TokenKind.IDENT).value]
+            while self._match(TokenKind.COMMA):
+                names.append(self._expect(TokenKind.IDENT, "Expected another variable name").value)
+            self._expect(TokenKind.EQ, "Expected '=' after the variable names")
+            return DestructureDecl(names=names, value=self._parse_expression(),
+                                   line=tok.line, col=tok.col)
         name_tok = self._expect(TokenKind.IDENT, "Expected variable name after 'viluva'")
         type_ann = self._parse_optional_type_annotation()
         self._expect(TokenKind.EQ, "Expected '=' after variable name")
@@ -239,8 +335,8 @@ class Parser:
 
     # ── Functions ─────────────────────────────────────────────────────────────
 
-    def _parse_function_decl(self) -> FunctionDecl:
-        tok = self._advance()   # 'karyam'
+    def _parse_function_decl(self, signature_ok: bool = False) -> FunctionDecl:
+        tok = self._expect(TokenKind.KARYAM)
         name_tok = self._expect(TokenKind.IDENT, "Expected function name after 'karyam'")
         self._expect(TokenKind.LPAREN)
         params = self._parse_param_list()
@@ -250,7 +346,10 @@ class Parser:
             ret = self._parse_type()
         elif self._match(TokenKind.THIN_ARROW):
             ret = self._parse_type()
-        body = self._parse_block()
+        if signature_ok and not self._check(TokenKind.LBRACE):
+            body = None
+        else:
+            body = self._parse_block()
         return FunctionDecl(name=name_tok.value, params=params, return_type=ret,
                             body=body, is_async=False, line=tok.line, col=tok.col)
 
@@ -267,7 +366,8 @@ class Parser:
 
     def _parse_param(self) -> Param:
         tok = self._peek()
-        name_tok = self._expect(TokenKind.IDENT, "Expected parameter name")
+        name_tok = self._match(TokenKind.SELF) or \
+            self._expect(TokenKind.IDENT, "Expected parameter name")
         type_ann = self._parse_optional_type_annotation()
         default  = None
         if self._match(TokenKind.EQ):
@@ -277,9 +377,11 @@ class Parser:
 
     def _parse_return(self) -> ReturnStmt:
         tok = self._advance()   # 'phalitham'
-        # Check if there's an expression following on the same token
+        # The value has to start on the same line, so a bare 'phalitham' returns
+        # shunyam instead of swallowing the statement below it.
         value = None
-        if not self._at_end() and not self._check(TokenKind.RBRACE):
+        if not self._at_end() and not self._on_new_line() \
+                and not self._check(TokenKind.RBRACE, TokenKind.SEMICOLON):
             value = self._parse_expression()
         return ReturnStmt(value=value, line=tok.line, col=tok.col)
 
@@ -287,12 +389,16 @@ class Parser:
 
     def _parse_block(self) -> Block:
         tok = self._expect(TokenKind.LBRACE, "Expected '{' to start block")
+        self._enter()
+        group, self._group = self._group, 0
         body: list[Node] = []
         while not self._check(TokenKind.RBRACE) and not self._at_end():
             stmt = self._parse_statement()
             if stmt is not None:
                 body.append(stmt)
-        self._expect(TokenKind.RBRACE, "Expected '}' to close block")
+        self._expect(TokenKind.RBRACE, f"The '{{' on line {tok.line} is never closed")
+        self._group = group
+        self._leave()
         return Block(body=body, line=tok.line, col=tok.col)
 
     # ── Control flow ──────────────────────────────────────────────────────────
@@ -316,6 +422,22 @@ class Parser:
         return IfStmt(condition=cond, then_block=then, elif_arms=elif_arms,
                       else_block=else_block, line=tok.line, col=tok.col)
 
+    def _parse_try(self) -> TryStmt:
+        tok = self._advance()   # 'prayathninchu'
+        body = self._parse_block()
+        name, catch, final = None, None, None
+        if self._match(TokenKind.PATTUKO):
+            name_tok = self._match(TokenKind.IDENT)
+            name = name_tok.value if name_tok else None
+            catch = self._parse_block()
+        if self._match(TokenKind.VIDUDALA):
+            final = self._parse_block()
+        if catch is None and final is None:
+            raise ParseError("'prayathninchu' needs a 'pattuko' or 'vidudala' block",
+                             self._peek(), "prayathninchu { ... } pattuko e { ... }")
+        return TryStmt(body=body, catch_name=name, catch_block=catch,
+                       finally_block=final, line=tok.line, col=tok.col)
+
     def _parse_while(self) -> WhileStmt:
         tok = self._advance()   # 'alaa'
         cond = self._parse_expression()
@@ -325,11 +447,14 @@ class Parser:
     def _parse_for_each(self) -> ForEachStmt:
         tok = self._advance()   # 'prathi'
         var_tok = self._expect(TokenKind.IDENT, "Expected loop variable after 'prathi'")
+        var2 = None
+        if self._match(TokenKind.COMMA):
+            var2 = self._expect(TokenKind.IDENT, "Expected a second loop variable").value
         self._expect(TokenKind.LO, "Expected 'lo' after loop variable name (e.g. prathi x lo list)")
         iterable = self._parse_expression()
         body = self._parse_block()
         return ForEachStmt(var=var_tok.value, iterable=iterable,
-                           body=body, line=tok.line, col=tok.col)
+                           body=body, var2=var2, line=tok.line, col=tok.col)
 
     def _parse_loop(self) -> LoopStmt:
         tok = self._advance()   # 'loop'
@@ -340,43 +465,84 @@ class Parser:
         tok = self._advance()   # 'tirugu'
         subject = self._parse_expression()
         self._expect(TokenKind.LBRACE)
+        self._enter()
+        group, self._group = self._group, 0
         arms: list[MatchArm] = []
         default_body: Optional[Node] = None
 
         while not self._check(TokenKind.RBRACE) and not self._at_end():
+            if self._match(TokenKind.SEMICOLON, TokenKind.COMMA):
+                continue
             if self._match(TokenKind.DEFAULT):
-                self._expect(TokenKind.ARROW)
-                if self._check(TokenKind.LBRACE):
-                    default_body = self._parse_block()
-                else:
-                    default_body = self._parse_expression()
-            elif self._check(TokenKind.STHITHI):
-                self._advance()   # consume 'sthithi'
-                pattern = self._parse_expression()
-                self._expect(TokenKind.ARROW)
-                if self._check(TokenKind.LBRACE):
-                    arm_body: Node = self._parse_block()
-                else:
-                    arm_body = self._parse_expression()
-                arms.append(MatchArm(pattern=pattern, body=arm_body,
+                default_body = self._parse_arm_body()
+            elif self._match(TokenKind.STHITHI):
+                pattern = self._parse_pattern()
+                more: list[Node] = []
+                while self._match(TokenKind.COMMA):
+                    more.append(self._parse_pattern())
+                guard = self._parse_expression() if self._match(TokenKind.OKAVELA) else None
+                arms.append(MatchArm(pattern=pattern, more=more, guard=guard,
+                                     body=self._parse_arm_body(),
                                      line=pattern.line, col=pattern.col))
             else:
                 raise ParseError("Expected 'sthithi' or 'default' in match block", self._peek())
 
-        self._expect(TokenKind.RBRACE)
+        self._expect(TokenKind.RBRACE, f"The 'tirugu' block on line {tok.line} is never closed")
+        self._group = group
+        self._leave()
         return MatchStmt(subject=subject, arms=arms, default=default_body,
                          line=tok.line, col=tok.col)
+
+    def _parse_arm_body(self) -> Node:
+        self._expect(TokenKind.ARROW, "Expected '=>' before the result of this case")
+        if self._check(TokenKind.LBRACE):
+            return self._parse_block()
+        if self._peek().kind in (TokenKind.PHALITHAM, TokenKind.AAPU,
+                                 TokenKind.KONASAGINCHU, TokenKind.TAPPU):
+            stmt = self._parse_statement()
+            return Block(body=[stmt], line=stmt.line, col=stmt.col)
+        return self._parse_expression()
+
+    def _parse_pattern(self) -> Node:
+        tok = self._peek()
+        if tok.kind == TokenKind.IDENT and tok.value == "_":
+            self._advance()
+            return Wildcard(line=tok.line, col=tok.col)
+        expr = self._parse_expression()
+        # Shape.Circle(r) and Sari(x) take a value apart and name its pieces.
+        if isinstance(expr, MethodCall) and isinstance(expr.obj, Identifier) \
+                and expr.args and all(isinstance(a, Identifier) for a in expr.args):
+            callee = FieldAccess(obj=expr.obj, field=expr.method, line=expr.line, col=expr.col)
+            return VariantPattern(callee=callee, names=[a.name for a in expr.args],
+                                  line=expr.line, col=expr.col)
+        if isinstance(expr, Call) and isinstance(expr.callee, Identifier) \
+                and expr.callee.name in ("Sari", "Tappu", "Undu") \
+                and len(expr.arguments) == 1 and isinstance(expr.arguments[0], Identifier):
+            return VariantPattern(callee=expr.callee, names=[expr.arguments[0].name],
+                                  line=expr.line, col=expr.col)
+        return expr
 
     # ── Modules ───────────────────────────────────────────────────────────────
 
     def _parse_import(self) -> ImportStmt:
         tok = self._advance()   # 'digumathi'
-        module_tok = self._expect(TokenKind.IDENT, "Expected module name after 'digumathi'")
-        name = None
+        path_tok = self._match(TokenKind.STRING)
+        if path_tok:
+            return ImportStmt(module=path_tok.value, name=None, is_path=True,
+                              line=tok.line, col=tok.col)
+        first = [self._expect(TokenKind.IDENT, "Expected module name after 'digumathi'").value]
+        while self._match(TokenKind.COMMA):
+            first.append(self._expect(TokenKind.IDENT, "Expected another name").value)
         if self._match(TokenKind.VETHUKU):
-            name_tok = self._expect(TokenKind.IDENT)
-            name = name_tok.value
-        return ImportStmt(module=module_tok.value, name=name, line=tok.line, col=tok.col)
+            # digumathi sqrt, floor vethuku math
+            path_tok = self._match(TokenKind.STRING)
+            source = path_tok or self._expect(TokenKind.IDENT, "Expected a module name after 'vethuku'")
+            return ImportStmt(module=source.value, name=first[0], names=first,
+                              is_path=path_tok is not None, line=tok.line, col=tok.col)
+        if len(first) > 1:
+            raise ParseError("Expected 'vethuku' and a module name", self._peek(),
+                             f"digumathi {', '.join(first)} vethuku math")
+        return ImportStmt(module=first[0], name=None, line=tok.line, col=tok.col)
 
     def _parse_export(self) -> ExportStmt:
         tok = self._advance()   # 'egumathi'
@@ -423,8 +589,9 @@ class Parser:
         self._expect(TokenKind.LBRACE)
         methods: list[FunctionDecl] = []
         while not self._check(TokenKind.RBRACE) and not self._at_end():
-            if self._check(TokenKind.KARYAM):
-                methods.append(self._parse_function_decl())
+            if self._match(TokenKind.SEMICOLON):
+                continue
+            methods.append(self._parse_function_decl(signature_ok=True))
         self._expect(TokenKind.RBRACE)
         return TraitDecl(name=name_tok.value, methods=methods, line=tok.line, col=tok.col)
 
@@ -437,8 +604,9 @@ class Parser:
         self._expect(TokenKind.LBRACE)
         methods: list[FunctionDecl] = []
         while not self._check(TokenKind.RBRACE) and not self._at_end():
-            if self._check(TokenKind.KARYAM):
-                methods.append(self._parse_function_decl())
+            if self._match(TokenKind.SEMICOLON):
+                continue
+            methods.append(self._parse_function_decl())
         self._expect(TokenKind.RBRACE)
         return ImplBlock(type_name=type_name_tok.value, trait_name=trait_name,
                          methods=methods, line=tok.line, col=tok.col)
@@ -453,28 +621,49 @@ class Parser:
     # ══════════════════════════════════════════════════════════════════════════
 
     def _parse_expression(self) -> Node:
-        return self._parse_assignment()
+        self._enter()
+        node = self._parse_assignment()
+        self._leave()
+        return node
 
     def _parse_assignment(self) -> Node:
         """Handle:  name = expr   or   obj[idx] = expr"""
-        left = self._parse_logical_or()
+        left = self._parse_coalesce()
+
+        if self._peek().kind in _AUG_OPS and self._continues():
+            tok = self._advance()
+            if not isinstance(left, (Identifier, Index, FieldAccess)):
+                raise ParseError("Only a variable, item or field can be changed", tok)
+            return AugAssign(target=left, operator=_AUG_OPS[tok.kind],
+                             value=self._parse_expression(), line=tok.line, col=tok.col)
 
         if self._check(TokenKind.EQ):
             tok = self._advance()   # '='
-            right = self._parse_assignment()   # right-associative
+            right = self._parse_expression()   # right-associative
             if isinstance(left, Identifier):
                 return Assignment(name=left.name, value=right, line=tok.line, col=tok.col)
             if isinstance(left, Index):
                 return IndexAssignment(obj=left.obj, index=left.index, value=right,
                                        line=tok.line, col=tok.col)
-            # Fallback: assignment to arbitrary lvalue (will fail at runtime)
-            return Assignment(name=str(left), value=right, line=tok.line, col=tok.col)
+            if isinstance(left, FieldAccess):
+                return FieldAssignment(obj=left.obj, field=left.field, value=right,
+                                       line=tok.line, col=tok.col)
+            raise ParseError("Only a variable, item or field can be assigned to", tok,
+                             "Use '==' to compare two values")
 
+        return left
+
+    def _parse_coalesce(self) -> Node:
+        left = self._parse_logical_or()
+        while self._check(TokenKind.COALESCE):
+            op = self._advance()
+            left = BinaryOp(left=left, operator="??", right=self._parse_logical_or(),
+                            line=op.line, col=op.col)
         return left
 
     def _parse_logical_or(self) -> Node:
         left = self._parse_logical_and()
-        while self._check(TokenKind.OR_OR):
+        while self._check(TokenKind.OR_OR) or (self._check(TokenKind.LEDA) and self._continues()):
             op = self._advance()
             right = self._parse_logical_and()
             left = BinaryOp(left=left, operator="||", right=right,
@@ -483,7 +672,7 @@ class Parser:
 
     def _parse_logical_and(self) -> Node:
         left = self._parse_equality()
-        while self._check(TokenKind.AND_AND):
+        while self._check(TokenKind.AND_AND) or (self._check(TokenKind.MARIYU) and self._continues()):
             op = self._advance()
             right = self._parse_equality()
             left = BinaryOp(left=left, operator="&&", right=right,
@@ -491,8 +680,18 @@ class Parser:
         return left
 
     def _parse_equality(self) -> Node:
-        left = self._parse_range()
+        left = self._parse_comparison()
         while self._check(TokenKind.EQ_EQ, TokenKind.BANG_EQ):
+            op = self._advance()
+            right = self._parse_comparison()
+            left = BinaryOp(left=left, operator=op.value, right=right,
+                            line=op.line, col=op.col)
+        return left
+
+    def _parse_comparison(self) -> Node:
+        left = self._parse_range()
+        while self._check(TokenKind.LT, TokenKind.LT_EQ,
+                           TokenKind.GT, TokenKind.GT_EQ, TokenKind.LO):
             op = self._advance()
             right = self._parse_range()
             left = BinaryOp(left=left, operator=op.value, right=right,
@@ -500,28 +699,26 @@ class Parser:
         return left
 
     def _parse_range(self) -> Node:
-        """Handle: start..end  (range literal, lower precedence than comparison)"""
-        left = self._parse_comparison()
-        if self._check(TokenKind.DOT_DOT):
-            op  = self._advance()
-            right = self._parse_comparison()
-            return BinaryOp(left=left, operator="..", right=right,
-                            line=op.line, col=op.col)
-        return left
-
-    def _parse_comparison(self) -> Node:
+        """Handle: start..end and start..=end  (binds tighter than comparison)"""
         left = self._parse_term()
-        while self._check(TokenKind.LT, TokenKind.LT_EQ,
-                           TokenKind.GT, TokenKind.GT_EQ):
-            op = self._advance()
-            right = self._parse_term()
-            left = BinaryOp(left=left, operator=op.value, right=right,
+        if self._check(TokenKind.DOT_DOT, TokenKind.DOT_DOT_EQ):
+            op  = self._advance()
+            if op.kind == TokenKind.DOT_DOT and self._check(TokenKind.RBRACKET):
+                right: Node = NullLiteral(line=op.line, col=op.col)   # items[2..]
+            else:
+                right = self._parse_term()
+            return BinaryOp(left=left, operator=op.value, right=right,
                             line=op.line, col=op.col)
         return left
 
     def _parse_term(self) -> Node:
         left = self._parse_factor()
         while self._check(TokenKind.PLUS, TokenKind.MINUS):
+            if self._check(TokenKind.MINUS) and not self._continues():
+                # On a new line, '-x' starts a statement and '- x' carries on the sum.
+                minus, after = self._peek(), self._peek(1)
+                if after.line == minus.line and after.col == minus.col + 1:
+                    break
             op = self._advance()
             right = self._parse_factor()
             left = BinaryOp(left=left, operator=op.value, right=right,
@@ -538,9 +735,17 @@ class Parser:
         return left
 
     def _parse_unary(self) -> Node:
+        if self._check(TokenKind.KAADU):
+            op = self._advance()
+            self._enter()
+            rhs = self._parse_equality()
+            self._leave()
+            return UnaryOp(operator="!", operand=rhs, line=op.line, col=op.col)
         if self._check(TokenKind.BANG, TokenKind.MINUS):
             op  = self._advance()
+            self._enter()
             rhs = self._parse_unary()
+            self._leave()
             return UnaryOp(operator=op.value, operand=rhs,
                            line=op.line, col=op.col)
         return self._parse_power()
@@ -549,7 +754,9 @@ class Parser:
         base = self._parse_postfix()
         if self._check(TokenKind.STAR_STAR):
             op  = self._advance()
+            self._enter()
             exp = self._parse_unary()   # right-associative
+            self._leave()
             return BinaryOp(left=base, operator="**", right=exp,
                             line=op.line, col=op.col)
         return base
@@ -559,18 +766,19 @@ class Parser:
         node = self._parse_primary()
 
         while True:
-            if self._check(TokenKind.LPAREN):
+            if self._check(TokenKind.LPAREN) and self._continues():
                 # Call: expr(args)
                 tok = self._advance()
-                args = self._parse_arg_list()
-                self._expect(TokenKind.RPAREN)
+                args = self._parse_arg_list(tok)
                 node = Call(callee=node, arguments=args,
                             line=tok.line, col=tok.col)
 
-            elif self._check(TokenKind.LBRACKET):
+            elif self._check(TokenKind.LBRACKET) and self._continues():
                 # Index or slice: expr[idx] or expr[a..b]
                 tok = self._advance()
+                self._group += 1
                 idx = self._parse_expression()
+                self._group -= 1
                 if self._check(TokenKind.DOT_DOT):
                     self._advance()
                     end = self._parse_expression()
@@ -584,12 +792,14 @@ class Parser:
 
             elif self._check(TokenKind.DOT):
                 tok = self._advance()
-                field_tok = self._expect(TokenKind.IDENT)
-                if self._check(TokenKind.LPAREN):
+                field_tok = self._peek()
+                # A keyword is fine as a field name: result.tappu
+                if field_tok.kind != TokenKind.IDENT and field_tok.value not in KEYWORDS:
+                    raise ParseError("Expected a field or method name after '.'", field_tok)
+                self._advance()
+                if self._check(TokenKind.LPAREN) and self._continues():
                     # Method call: obj.method(args)
-                    self._advance()
-                    args = self._parse_arg_list()
-                    self._expect(TokenKind.RPAREN)
+                    args = self._parse_arg_list(self._advance())
                     node = MethodCall(obj=node, method=field_tok.value, args=args,
                                       line=tok.line, col=tok.col)
                 else:
@@ -613,6 +823,8 @@ class Parser:
         if tok.kind == TokenKind.INTEGER:
             self._advance()
             raw = tok.value.replace("_", "")
+            if len(raw) > 10_000:
+                raise ParseError("This number is too long to write out", tok, "Use ** instead")
             val = int(raw, 16) if raw.startswith("0x") or raw.startswith("0X") else int(raw)
             return IntLiteral(value=val, line=tok.line, col=tok.col)
 
@@ -662,11 +874,24 @@ class Parser:
         # when not inside a for loop — handled via BinaryOp with DOT_DOT)
 
         # Identifier or struct literal
+        if tok.kind == TokenKind.OKAVELA:
+            return self._parse_if()
+        if tok.kind == TokenKind.TIRUGU:
+            return self._parse_match()
+        if tok.kind == TokenKind.PRAYATHNINCHU:
+            return self._parse_try()
+        if tok.kind == TokenKind.NEKKADI:      # await: the value is already here
+            self._advance()
+            return self._parse_unary()
+        if tok.kind in (TokenKind.SELF, TokenKind.ADUGU):
+            self._advance()
+            return Identifier(name=tok.value, line=tok.line, col=tok.col)
+
         if tok.kind == TokenKind.IDENT:
             self._advance()
             ident = Identifier(name=tok.value, line=tok.line, col=tok.col)
             # Struct literal: TypeName { field: expr, ... }
-            if self._check(TokenKind.LBRACE):
+            if self._check(TokenKind.LBRACE) and not self._on_new_line():
                 # Peek ahead: if next-next is IDENT COLON, it's a struct literal
                 if self._peek(1).kind == TokenKind.IDENT and self._peek(2).kind == TokenKind.COLON:
                     return self._parse_struct_literal(tok)
@@ -683,12 +908,13 @@ class Parser:
             self._advance()
             return Identifier(name=tok.value, line=tok.line, col=tok.col)
 
-        raise ParseError(
-            f"Unexpected token in expression",
-
-            tok,
-            "Expected a value, variable name, or expression"
-        )
+        if tok.kind == TokenKind.EOF:
+            raise ParseError("The program ends in the middle of an expression", tok)
+        if tok.value in KEYWORDS:
+            raise ParseError(f"'{tok.value}' is a keyword, so it can't be used here", tok,
+                             "Pick another name")
+        raise ParseError(f"Unexpected '{tok.value}'", tok,
+                         "Expected a value, variable name, or expression")
 
     def _parse_grouped_or_tuple(self) -> Node:
         tok = self._advance()   # '('
@@ -696,6 +922,7 @@ class Parser:
             self._advance()
             return TupleLiteral(elements=[], line=tok.line, col=tok.col)
 
+        self._group += 1
         first = self._parse_expression()
         if self._match(TokenKind.COMMA):
             # Tuple
@@ -704,13 +931,18 @@ class Parser:
                 elements.append(self._parse_expression())
                 if not self._match(TokenKind.COMMA):
                     break
-            self._expect(TokenKind.RPAREN)
+            self._close_paren(tok)
             return TupleLiteral(elements=elements, line=tok.line, col=tok.col)
-        self._expect(TokenKind.RPAREN)
+        self._close_paren(tok)
         return first
+
+    def _close_paren(self, opening: Token) -> None:
+        self._expect(TokenKind.RPAREN, f"The '(' on line {opening.line} is never closed")
+        self._group -= 1
 
     def _parse_array_literal(self) -> ArrayLiteral:
         tok = self._advance()   # '['
+        self._group += 1
         elements: list[Node] = []
         if not self._check(TokenKind.RBRACKET):
             elements.append(self._parse_expression())
@@ -718,7 +950,8 @@ class Parser:
                 if self._check(TokenKind.RBRACKET):
                     break
                 elements.append(self._parse_expression())
-        self._expect(TokenKind.RBRACKET)
+        self._expect(TokenKind.RBRACKET, f"The '[' on line {tok.line} is never closed")
+        self._group -= 1
         return ArrayLiteral(elements=elements, line=tok.line, col=tok.col)
 
     def _parse_map_literal(self) -> MapLiteral:
@@ -760,15 +993,15 @@ class Parser:
             body = self._parse_expression()
         return Closure(params=params, body=body, line=tok.line, col=tok.col)
 
-    def _parse_arg_list(self) -> list[Node]:
+    def _parse_arg_list(self, opening: Token) -> list[Node]:
+        """Arguments up to and including the closing ')'."""
+        self._group += 1
         args: list[Node] = []
-        if self._check(TokenKind.RPAREN):
-            return args
-        args.append(self._parse_expression())
-        while self._match(TokenKind.COMMA):
-            if self._check(TokenKind.RPAREN):
-                break
+        while not self._check(TokenKind.RPAREN) and not self._at_end():
             args.append(self._parse_expression())
+            if not self._match(TokenKind.COMMA):
+                break
+        self._close_paren(opening)
         return args
 
     # ── F-string interpolation ────────────────────────────────────────────────
@@ -777,39 +1010,92 @@ class Parser:
         """
         Split f-string raw text into literal strings and embedded expressions.
         e.g. "Hello, {peru}!" → ["Hello, ", Identifier("peru"), "!"]
+
+        {{ and }} are plain braces, and {price:.2f} formats a value.
         """
+        from ..lexer.lexer import Lexer as _Lexer, LexerError
+        escapes = {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}
         parts: list[str | Node] = []
-        i = 0
         buf: list[str] = []
-        while i < len(raw):
-            if raw[i] == "{":
-                if buf:
-                    parts.append("".join(buf))
-                    buf = []
-                # find matching '}'
-                depth = 1
+        i, n = 0, len(raw)
+        here = Token(TokenKind.FSTRING, raw, line, col)
+
+        def position(at: int) -> tuple[int, int]:
+            before = raw[:at]
+            rows = before.count("\n")
+            if rows:
+                return line + rows, at - before.rfind("\n")
+            return line, col + 2 + at          # skip the leading f"
+
+        while i < n:
+            ch = raw[i]
+            if ch == "\\" and i + 1 < n:
+                buf.append(escapes.get(raw[i + 1], raw[i + 1]))
+                i += 2
+                continue
+            if raw[i:i + 2] in ("{{", "}}"):
+                buf.append(ch)
+                i += 2
+                continue
+            if ch != "{":
+                buf.append(ch)
                 i += 1
-                expr_buf: list[str] = []
-                while i < len(raw) and depth > 0:
-                    if raw[i] == "{":
-                        depth += 1
-                    elif raw[i] == "}":
-                        depth -= 1
-                        if depth == 0:
-                            i += 1
-                            break
-                    expr_buf.append(raw[i])
-                    i += 1
-                expr_src = "".join(expr_buf).strip()
-                # Re-lex and parse the interpolated expression
-                from ..lexer.lexer import Lexer as _Lexer
-                inner_tokens = _Lexer(expr_src, "<fstring>").tokenize()
-                inner_parser = Parser(inner_tokens)
-                expr_node = inner_parser._parse_expression()
-                parts.append(expr_node)
-            else:
-                buf.append(raw[i])
-                i += 1
+                continue
+
+            if buf:
+                parts.append("".join(buf))
+                buf = []
+            start = i + 1
+            end, spec_at = self._scan_interpolation(raw, start)
+            if end < 0:
+                raise ParseError("A '{' in this f-string is never closed", here,
+                                 "Write '{{' for a plain brace")
+            stop = spec_at if spec_at >= 0 else end
+            expr_src = raw[start:stop]
+            if not expr_src.strip():
+                raise ParseError("Empty '{}' in f-string", here, "Write '{{}}' for plain braces")
+            at_line, at_col = position(start)
+            try:
+                inner = Parser(_Lexer(expr_src, "<fstring>", at_line, at_col).tokenize())
+            except LexerError as e:
+                raise ParseError(e.message, Token(TokenKind.FSTRING, expr_src, e.line, e.col)) from None
+            inner._group = 1
+            inner._nesting = self._nesting
+            node = inner._parse_expression()
+            if not inner._at_end():
+                raise ParseError("Unexpected text inside '{ }'", inner._peek())
+            if spec_at >= 0:
+                spec = raw[spec_at + 1:end].strip()
+                if not _FORMAT_SPEC.fullmatch(spec):
+                    raise ParseError(f"Unknown format ':{spec}'", here,
+                                     "Try :.2f for decimals, :>8 for width, or :, for commas")
+                node = FormattedValue(expr=node, spec=spec, line=node.line, col=node.col)
+            parts.append(node)
+            i = end + 1
         if buf:
             parts.append("".join(buf))
         return parts
+
+    @staticmethod
+    def _scan_interpolation(raw: str, i: int) -> tuple[int, int]:
+        """Find the '}' that ends an interpolation, and the ':' before a format."""
+        depth, quote, spec_at = 0, "", -1
+        while i < len(raw):
+            ch = raw[i]
+            if quote:
+                if ch == "\\":
+                    i += 1
+                elif ch == quote:
+                    quote = ""
+            elif ch in "\"'":
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if ch == "}" and depth == 0:
+                    return i, spec_at
+                depth -= 1
+            elif ch == ":" and depth == 0 and spec_at < 0:
+                spec_at = i
+            i += 1
+        return -1, -1

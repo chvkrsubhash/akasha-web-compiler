@@ -1,415 +1,656 @@
 """
-Akasha Stack-Based Virtual Machine
-===================================
+The Akasha virtual machine. Every program runs here, whether it started as a
+.akasha file, an .akb file, a REPL line, Studio or the online compiler.
 
-Executes compiled Akasha bytecode chunks (.akb) at high speed.
+Calls between Akasha functions do not use Python's own stack, so recursion is
+limited by Limits.depth and ends in a clear error instead of a crash.
 """
 
 from __future__ import annotations
 import sys
-import io
-from dataclasses import dataclass
-from typing import Any, Optional, Callable
-from ..compiler.bytecode.opcodes import OpCode, Instruction, CMP_SYMBOLS
-from ..compiler.bytecode.serializer import CodeChunk
-from ..compiler.interpreter.values import (
-    AkashaInt, AkashaFloat, AkashaBool, AkashaString,
-    AkashaArray, AkashaMap, AkashaTuple, SHUNYAM, _to_display_str
+from typing import Any, Callable, Optional
+
+from ..compiler.bytecode.opcodes import Code, OpCode as Op
+from . import modules, ops
+from .builtins import BUILTINS
+from .errors import AkashaRuntimeError, InputNeeded, LimitReached
+from .host import Host
+from .methods import arity_text, call_method
+from .suggest import did_you_mean
+from .values import (
+    LEDU, BoundMethod, Builtin, Cell, EnumType, EnumValue, ErrorValue, Function, MapValue,
+    ModuleValue, OptionValue, RangeValue, ResultValue, SecretValue, StructType, StructValue,
+    TraitType, VariantMaker, equal, preview, show, truthy, type_name,
 )
 
+if hasattr(sys, "set_int_max_str_digits"):
+    sys.set_int_max_str_digits(0)      # Limits.int_bits already bounds number size
 
-@dataclass
-class VMFunction:
-    """A user-defined function in the VM."""
-    chunk: CodeChunk
-    closure: dict[str, Any]
-
-    def __repr__(self) -> str:
-        return f"<karyam {self.chunk.name}>"
+_MISSING = object()       # a slot that has no value yet
+_DONE = object()
+_TIME_CHECK = 1024        # loop passes and calls between looks at the clock
+_NATIVE_DEPTH = 60        # callbacks inside callbacks (map inside map ...)
 
 
-@dataclass
-class CallFrame:
-    """A single execution frame on the call stack."""
-    chunk: CodeChunk
-    ip: int = 0
-    locals: dict[str, Any] = None # type: ignore
+class Frame:
+    __slots__ = ("function", "code", "ready", "ip", "stack", "slots", "tries", "globals", "cells")
 
-    def __post_init__(self) -> None:
-        if self.locals is None:
-            self.locals = {}
+    def __init__(self, function: Function, slots: list) -> None:
+        self.function = function
+        self.code: Code = function.code
+        self.ready = self.code.ready()
+        self.ip = 0
+        self.stack: list = []
+        self.slots = slots
+        self.tries: list[tuple[int, int]] = []
+        self.globals = function.globals
+        self.cells = function.cells
 
 
 class AkashaVM:
-    """Stack-based Virtual Machine executing Akasha bytecode."""
+    """
+    vm = AkashaVM(stdout=buffer)      or  AkashaVM(host=SandboxHost(...))
+    vm.execute(code)
+    """
 
-    def __init__(self, stdout: Optional[io.TextIOBase] = None) -> None:
-        self.stdout = stdout or sys.stdout
-        self.stack: list[Any] = []
-        self.frames: list[CallFrame] = []
+    def __init__(self, stdout: Any = None, host: Optional[Host] = None,
+                 tracer: Optional[Callable[["AkashaVM", Frame, int], None]] = None,
+                 loader: Optional[Callable[[str, str], Code]] = None) -> None:
+        self.host = host or Host(stdout=stdout)
         self.globals: dict[str, Any] = {}
-        self._init_builtins()
+        self.frames: list[Frame] = []
+        self.tracer = tracer
+        self._loader = loader
+        self._bundle: dict[str, Code] = {}
+        self._modules: dict[str, ModuleValue] = {}
+        self._loading: list[str] = []
+        self._ticks = 0
+        self._native = 0
 
-    def _init_builtins(self) -> None:
-        """Register built-in functions."""
-        self.globals["nijam"] = True
-        self.globals["abaddham"] = False
-        self.globals["shunyam"] = None
+    # ── Running ──────────────────────────────────────────────────────────────
 
-        self.globals["cheppu"] = self._builtin_cheppu
-        self.globals["range"] = self._builtin_range
-        self.globals["parimaanam"] = self._builtin_parimaanam
-        self.globals["type_of"] = self._builtin_type_of
-        self.globals["Sankhya"] = self._builtin_sankhya
-        self.globals["Padam"] = self._builtin_padam
-        self.globals["Dasamsam"] = self._builtin_dasamsam
-        self.globals["__call_method__"] = self._builtin_call_method
-
-    def _builtin_cheppu(self, *args: Any) -> None:
-        text = " ".join(self._display(a) for a in args)
-        self.stdout.write(text + "\n")
-        self.stdout.flush()
-
-    def _builtin_range(self, *args: Any) -> list[int]:
-        if len(args) == 1:
-            return list(range(int(args[0])))
-        if len(args) == 2:
-            return list(range(int(args[0]), int(args[1])))
-        if len(args) >= 3:
-            return list(range(int(args[0]), int(args[1]), int(args[2])))
-        return []
-
-    def _builtin_parimaanam(self, val: Any) -> int:
-        if isinstance(val, (list, tuple, str, dict)):
-            return len(val)
-        return 0
-
-    def _builtin_type_of(self, val: Any) -> str:
-        if isinstance(val, bool): return "Nijam"
-        if isinstance(val, int): return "Sankhya"
-        if isinstance(val, float): return "Dasamsam"
-        if isinstance(val, str): return "Padam"
-        if isinstance(val, list): return "Gumpu"
-        if isinstance(val, dict): return "Naksha"
-        if isinstance(val, tuple): return "Janta"
-        if val is None: return "Shunyam"
-        return type(val).__name__
-
-    def _builtin_sankhya(self, val: Any) -> int:
+    def execute(self, code: Code) -> Any:
+        """Run a compiled file. Its top-level names stay in self.globals."""
+        self.host.start()
+        self._bundle.update(code.modules)
+        self.frames.clear()
+        self._native = 0
         try:
-            return int(val)
-        except Exception:
-            return 0
+            return self._run_function(Function(code, (), self.globals), [])
+        except RecursionError:
+            raise LimitReached("The program went too deep and was stopped") from None
+        except MemoryError:
+            raise LimitReached("The program ran out of memory") from None
+        finally:
+            self.frames.clear()
 
-    def _builtin_padam(self, val: Any) -> str:
-        return self._display(val)
+    def call(self, fn: Any, args: list) -> Any:
+        """Call any Akasha function value from Python, as map() and sort() do."""
+        if type(fn) is Function:
+            return self._run_function(fn, args)
+        return self._call_native(fn, args)
 
-    def _builtin_dasamsam(self, val: Any) -> float:
+    def _run_function(self, fn: Function, args: list) -> Any:
+        if self._native >= _NATIVE_DEPTH:
+            raise AkashaRuntimeError("Functions passed to map, filter or sort are nested too deeply",
+                                     kind="RecursionError")
+        base = len(self.frames)
+        self._push(fn, args)
+        self._native += 1
         try:
-            return float(val)
-        except Exception:
-            return 0.0
+            return self._loop(base)
+        finally:
+            self._native -= 1
+            del self.frames[base:]
 
-    def _builtin_call_method(self, obj: Any, method_name: str, *args: Any) -> Any:
-        """Dynamic method dispatch for collections and strings."""
-        if isinstance(obj, list):
-            if method_name == "map" and args:
-                fn = args[0]
-                return [self._invoke_callable(fn, [item]) for item in obj]
-            if method_name == "filter" and args:
-                fn = args[0]
-                return [item for item in obj if bool(self._invoke_callable(fn, [item]))]
-            if method_name == "reduce" and len(args) >= 2:
-                fn, acc = args[0], args[1]
-                for item in obj:
-                    acc = self._invoke_callable(fn, [acc, item])
-                return acc
-            if method_name == "cherchu" and args:
-                obj.append(args[0])
-                return None
-            if method_name == "length":
-                return len(obj)
+    def _push(self, fn: Function, args: list) -> Frame:
+        code = fn.code
+        given = len(args)
+        most = len(code.params)
+        if not code.required <= given <= most:
+            if given < code.required:
+                missing = code.params[given:code.required]
+                raise AkashaRuntimeError(
+                    f"{code.name}() is missing {', '.join(missing)}", kind="TypeError",
+                    suggestion=f"It needs {arity_text(code.required, most)} argument(s), but got {given}")
+            raise AkashaRuntimeError(
+                f"{code.name}() was given too many arguments", kind="TypeError",
+                suggestion=f"It needs {arity_text(code.required, most)}, but got {given}")
+        if len(self.frames) >= self.host.limits.depth:
+            raise AkashaRuntimeError(
+                f"{code.name}() called itself too many times ({len(self.frames):,} calls deep)",
+                suggestion="Check the okavela that should stop the recursion", kind="RecursionError")
+        frame = Frame(fn, args + [_MISSING] * (code.slots - given))
+        self.frames.append(frame)
+        return frame
 
-        if isinstance(obj, str):
-            if method_name == "upper": return obj.upper()
-            if method_name == "lower": return obj.lower()
-            if method_name == "length": return len(obj)
-            if method_name == "contains" and args: return str(args[0]) in obj
-            if method_name == "replace" and len(args) >= 2: return obj.replace(str(args[0]), str(args[1]))
+    def _call_native(self, fn: Any, args: list) -> Any:
+        t = type(fn)
+        if t is Builtin:
+            fewest, most = fn.arity
+            if len(args) < fewest or (most is not None and len(args) > most):
+                raise AkashaRuntimeError(f"{fn.name}() needs {arity_text(fewest, most)} argument(s), "
+                                         f"but got {len(args)}", kind="TypeError")
+            return fn.fn(self, args)
+        if t is StructType:
+            if len(args) != len(fn.fields):
+                raise AkashaRuntimeError(f"{fn.name} has {len(fn.fields)} fields, but got {len(args)} values",
+                                         suggestion=f"{fn.name}({', '.join(fn.fields)})", kind="TypeError")
+            return self._make_struct(fn, dict(zip(fn.fields, args)))
+        if t is VariantMaker:
+            if len(args) != fn.count:
+                raise AkashaRuntimeError(f"{fn.type.name}.{fn.variant} needs {fn.count} value(s), "
+                                         f"but got {len(args)}", kind="TypeError")
+            return EnumValue(fn.type, fn.variant, tuple(args))
+        if t is BoundMethod:
+            method = _user_methods(fn.receiver).get(fn.name)
+            if method is not None:
+                return self.call(method, [fn.receiver, *args])
+        raise AkashaRuntimeError(f"{type_name(fn)} ({preview(fn, 30)}) cannot be called", kind="TypeError",
+                                 suggestion="Only a karyam or muppu can be called")
 
-        if isinstance(obj, dict):
-            if method_name == "keys": return list(obj.keys())
-            if method_name == "values": return list(obj.values())
+    def _make_struct(self, type_: StructType, fields: dict[str, Any]) -> StructValue:
+        for name, wanted in zip(type_.fields, type_.types):
+            if wanted:
+                fields[name] = ops.coerce(fields[name], wanted, f"Field '{name}'")
+        return StructValue(type_, fields)
 
-        raise AttributeError(f"Object of type '{type(obj).__name__}' has no method '{method_name}'")
+    # ── The loop ─────────────────────────────────────────────────────────────
 
-    def _display(self, val: Any) -> str:
-        if val is True: return "nijam"
-        if val is False: return "abaddham"
-        if val is None: return "shunyam"
-        if isinstance(val, float) and val == int(val): return str(val)
-        return str(val)
+    def _loop(self, base: int) -> Any:
+        """Run until the frame at index base returns."""
+        while True:
+            try:
+                return self._dispatch(base)
+            except (LimitReached, InputNeeded):
+                self._locate(sys.exc_info()[1], base)
+                raise
+            except AkashaRuntimeError as error:
+                self._locate(error, base)
+                if not self._handle(error, base):
+                    raise
+            except (RecursionError, MemoryError):
+                raise
+            except OverflowError:
+                error = AkashaRuntimeError("This number is too large", kind="NumberError")
+                self._locate(error, base)
+                if not self._handle(error, base):
+                    raise error from None
 
-    def execute(self, chunk: CodeChunk, initial_locals: Optional[dict[str, Any]] = None) -> Any:
-        """Run a compiled bytecode chunk to completion."""
-        top_frame = CallFrame(chunk=chunk, ip=0, locals=dict(initial_locals) if initial_locals is not None else {})
-        self.frames = [top_frame]
-        self.stack.clear()
+    def _locate(self, error: Any, base: int) -> None:
+        if not isinstance(error, AkashaRuntimeError):
+            return
+        frame = self.frames[-1]
+        at = min(max(frame.ip - 1, 0), len(frame.code.instructions) - 1)
+        ins = frame.code.instructions[at]
+        if not error.line:
+            error.at(ins.line, ins.col)
+            error.filename = frame.code.filename
+            for outer, inner in zip(reversed(self.frames[:-1]), reversed(self.frames)):
+                calling = outer.code.instructions[max(outer.ip - 1, 0)]
+                error.trace.append((inner.code.name + ("" if inner.code.name[0] == "<" else "()"), calling.line))
+                if len(error.trace) >= 200:
+                    break
 
-        while self.frames:
-            frame = self.frames[-1]
-            if frame.ip >= len(frame.chunk.instructions):
-                self.frames.pop()
-                continue
+    def _handle(self, error: AkashaRuntimeError, base: int) -> bool:
+        """Jump to the nearest 'pattuko' or 'vidudala' within these frames."""
+        for i in range(len(self.frames) - 1, base - 1, -1):
+            frame = self.frames[i]
+            if frame.tries:
+                del self.frames[i + 1:]
+                frame.ip, height = frame.tries.pop()
+                del frame.stack[height:]
+                caught = ErrorValue(error.message, error.kind, error.line, error.value)
+                caught.cause = error
+                frame.stack.append(caught)
+                return True
+        return False
 
-            inst = frame.chunk.instructions[frame.ip]
-            frame.ip += 1
+    def _tick(self) -> None:
+        self._ticks = 0
+        self.host.check_time()
 
-            op = inst.opcode
-            arg = inst.arg
+    def _dispatch(self, base: int) -> Any:
+        frames, host = self.frames, self.host
+        frame = frames[-1]
+        ready, stack, slots, ip = frame.ready, frame.stack, frame.slots, frame.ip
+        push, pop = stack.append, stack.pop
 
-            # ── Stack & Constants ─────────────────────────────────────────────
-            if op == OpCode.LOAD_CONST:
-                self.stack.append(frame.chunk.constants[arg])
+        while True:
+            op, arg = ready[ip]
+            ip += 1
+            frame.ip = ip
 
-            elif op == OpCode.POP_TOP:
-                if self.stack: self.stack.pop()
-
-            elif op == OpCode.DUP_TOP:
-                self.stack.append(self.stack[-1])
-
-            elif op == OpCode.ROT_TWO:
-                a = self.stack.pop()
-                b = self.stack.pop()
-                self.stack.append(a)
-                self.stack.append(b)
-
-            # ── Variables & Names ─────────────────────────────────────────────
-            elif op == OpCode.LOAD_NAME:
-                name = frame.chunk.names[arg]
-                if name in frame.locals:
-                    self.stack.append(frame.locals[name])
-                elif name in self.globals:
-                    self.stack.append(self.globals[name])
+            # Ordered by how often programs use them.
+            if op == 13:                                        # LOAD_FAST
+                push(slots[arg])
+            elif op == 10:                                      # LOAD_CONST
+                push(arg)
+            elif op == 11:                                      # LOAD_NAME
+                value = frame.globals.get(arg, _MISSING)
+                if value is _MISSING:
+                    value = BUILTINS.get(arg, _MISSING)
+                    if value is _MISSING:
+                        raise AkashaRuntimeError(
+                            f"'{arg}' was not found", kind="NameError",
+                            suggestion=did_you_mean(arg, [*frame.globals, *BUILTINS])
+                            or f"Declare it first: viluva {arg} = ...")
+                push(value)
+            elif op == 39:                                      # COMPARE_OP
+                b = pop()
+                a = stack[-1]
+                if arg == "==":
+                    stack[-1] = equal(a, b)
+                elif arg == "!=":
+                    stack[-1] = not equal(a, b)
+                elif type(a) is int and type(b) is int:
+                    stack[-1] = (a < b if arg == "<" else a <= b if arg == "<="
+                                 else a > b if arg == ">" else a >= b)
                 else:
-                    raise NameError(f"Name '{name}' is not defined (line {inst.line})")
-
-            elif op == OpCode.STORE_NAME:
-                name = frame.chunk.names[arg]
-                val = self.stack.pop()
-                frame.locals[name] = val
-                # Also synchronize with globals if top frame
-                if len(self.frames) == 1:
-                    self.globals[name] = val
-
-            elif op == OpCode.LOAD_GLOBAL:
-                name = frame.chunk.names[arg]
-                if name in self.globals:
-                    self.stack.append(self.globals[name])
+                    stack[-1] = ops.less(arg, a, b)
+            elif op == 51:                                      # POP_JUMP_IF_FALSE
+                value = pop()
+                if value is False or (value is not True and not truthy(value)):
+                    ip = arg
+            elif op == 30:                                      # BINARY_ADD
+                b = pop()
+                a = stack[-1]
+                stack[-1] = a + b if type(a) is int and type(b) is int else ops.add(host, a, b)
+            elif op == 31:                                      # BINARY_SUB
+                b = pop()
+                a = stack[-1]
+                stack[-1] = a - b if type(a) is int and type(b) is int else ops.arith(host, "-", a, b)
+            elif op == 14:                                      # STORE_FAST
+                slots[arg] = pop()
+            elif op == 91:                                      # CALL_FUNCTION
+                if arg:
+                    args = stack[-arg:]
+                    del stack[-arg:]
                 else:
-                    raise NameError(f"Global '{name}' is not defined")
-
-            elif op == OpCode.STORE_GLOBAL:
-                name = frame.chunk.names[arg]
-                self.globals[name] = self.stack.pop()
-
-            # ── Arithmetic ────────────────────────────────────────────────────
-            elif op == OpCode.BINARY_ADD:
-                b = self.stack.pop()
-                a = self.stack.pop()
-                if isinstance(a, str) or isinstance(b, str):
-                    self.stack.append(self._display(a) + self._display(b))
-                elif isinstance(a, list) and isinstance(b, list):
-                    self.stack.append(a + b)
+                    args = []
+                fn = pop()
+                self._ticks += 1
+                if self._ticks > _TIME_CHECK:
+                    self._tick()
+                if type(fn) is Function:
+                    frame = self._push(fn, args)
+                    ready, stack, slots, ip = frame.ready, frame.stack, frame.slots, 0
+                    push, pop = stack.append, stack.pop
                 else:
-                    self.stack.append(a + b)
-
-            elif op == OpCode.BINARY_SUB:
-                b = self.stack.pop()
-                a = self.stack.pop()
-                self.stack.append(a - b)
-
-            elif op == OpCode.BINARY_MUL:
-                b = self.stack.pop()
-                a = self.stack.pop()
-                self.stack.append(a * b)
-
-            elif op == OpCode.BINARY_DIV:
-                b = self.stack.pop()
-                a = self.stack.pop()
-                if b == 0:
-                    raise ZeroDivisionError(f"Division by zero at line {inst.line}")
-                self.stack.append(a / b)
-
-            elif op == OpCode.BINARY_MOD:
-                b = self.stack.pop()
-                a = self.stack.pop()
-                if b == 0:
-                    raise ZeroDivisionError(f"Modulo by zero at line {inst.line}")
-                self.stack.append(a % b)
-
-            elif op == OpCode.BINARY_POW:
-                b = self.stack.pop()
-                a = self.stack.pop()
-                self.stack.append(a ** b)
-
-            elif op == OpCode.UNARY_NEGATIVE:
-                self.stack.append(-self.stack.pop())
-
-            elif op == OpCode.UNARY_NOT:
-                self.stack.append(not bool(self.stack.pop()))
-
-            # ── Comparison ────────────────────────────────────────────────────
-            elif op == OpCode.COMPARE_OP:
-                b = self.stack.pop()
-                a = self.stack.pop()
-                cmp_type = CMP_SYMBOLS[arg] if 0 <= arg < len(CMP_SYMBOLS) else "=="
-                match cmp_type:
-                    case "==": self.stack.append(a == b)
-                    case "!=": self.stack.append(a != b)
-                    case "<":  self.stack.append(a < b)
-                    case "<=": self.stack.append(a <= b)
-                    case ">":  self.stack.append(a > b)
-                    case ">=": self.stack.append(a >= b)
-
-            # ── Jumps & Control Flow ──────────────────────────────────────────
-            elif op == OpCode.JUMP_ABSOLUTE:
-                frame.ip = arg
-
-            elif op == OpCode.JUMP_FORWARD:
-                frame.ip += arg
-
-            elif op == OpCode.POP_JUMP_IF_FALSE:
-                cond = self.stack.pop()
-                if not bool(cond):
-                    frame.ip = arg
-
-            elif op == OpCode.POP_JUMP_IF_TRUE:
-                cond = self.stack.pop()
-                if bool(cond):
-                    frame.ip = arg
-
-            elif op == OpCode.JUMP_IF_FALSE_OR_POP:
-                if not bool(self.stack[-1]):
-                    frame.ip = arg
+                    push(self._call_native(fn, args))
+            elif op == 93:                                      # RETURN_VALUE
+                value = pop()
+                frames.pop()
+                if len(frames) == base:
+                    return value
+                frame = frames[-1]
+                ready, stack, slots, ip = frame.ready, frame.stack, frame.slots, frame.ip
+                push, pop = stack.append, stack.pop
+                push(value)
+            elif op == 50:                                      # JUMP_ABSOLUTE
+                if arg < ip:
+                    self._ticks += 1
+                    if self._ticks > _TIME_CHECK:
+                        self._tick()
+                ip = arg
+            elif op == 12:                                      # STORE_NAME
+                frame.globals[arg] = pop()
+            elif op == 1:                                       # POP_TOP
+                pop()
+            elif op == 82:                                      # FOR_ITER
+                value = next(pop(), _DONE)
+                if value is _DONE:
+                    ip = arg
                 else:
-                    self.stack.pop()
-
-            elif op == OpCode.JUMP_IF_TRUE_OR_POP:
-                if bool(self.stack[-1]):
-                    frame.ip = arg
+                    push(value)
+            elif op == 63:                                      # BINARY_SUBSCR
+                index = pop()
+                stack[-1] = ops.get_index(host, stack[-1], index)
+            elif op == 92:                                      # CALL_METHOD
+                name, count = arg
+                if count:
+                    args = stack[-count:]
+                    del stack[-count:]
                 else:
-                    self.stack.pop()
-
-            # ── Iteration ─────────────────────────────────────────────────────
-            elif op == OpCode.GET_ITER:
-                iterable = self.stack.pop()
-                self.stack.append(iter(iterable))
-
-            elif op == OpCode.FOR_ITER:
-                iterator = self.stack[-1]
-                try:
-                    next_val = next(iterator)
-                    self.stack.append(next_val)
-                except StopIteration:
-                    self.stack.pop() # pop iterator
-                    frame.ip = arg   # jump past loop
-
-            # ── Collections ───────────────────────────────────────────────────
-            elif op == OpCode.BUILD_LIST:
-                items = [self.stack.pop() for _ in range(arg)]
-                items.reverse()
-                self.stack.append(items)
-
-            elif op == OpCode.BUILD_MAP:
-                mapping = {}
-                pairs = []
-                for _ in range(arg):
-                    v = self.stack.pop()
-                    k = self.stack.pop()
-                    pairs.append((k, v))
-                pairs.reverse()
-                for k, v in pairs:
-                    mapping[k] = v
-                self.stack.append(mapping)
-
-            elif op == OpCode.BUILD_TUPLE:
-                items = [self.stack.pop() for _ in range(arg)]
-                items.reverse()
-                self.stack.append(tuple(items))
-
-            elif op == OpCode.BINARY_SUBSCR:
-                idx = self.stack.pop()
-                container = self.stack.pop()
-                self.stack.append(container[idx])
-
-            elif op == OpCode.STORE_SUBSCR:
-                val = self.stack.pop()
-                idx = self.stack.pop()
-                container = self.stack.pop()
-                container[idx] = val
-
-            # ── Formatting & Printing ─────────────────────────────────────────
-            elif op == OpCode.PRINT_EXPR:
-                args = [self.stack.pop() for _ in range(arg)]
-                args.reverse()
-                self._builtin_cheppu(*args)
-                self.stack.append(None)
-
-
-            elif op == OpCode.FORMAT_VALUE:
-                val = self.stack.pop()
-                self.stack.append(self._display(val))
-
-            elif op == OpCode.BUILD_STRING:
-                parts = [self.stack.pop() for _ in range(arg)]
-                parts.reverse()
-                self.stack.append("".join(parts))
-
-            # ── Functions & Calls ─────────────────────────────────────────────
-            elif op == OpCode.MAKE_FUNCTION:
-                func_chunk = self.stack.pop()
-                fn = VMFunction(chunk=func_chunk, closure=dict(frame.locals))
-                self.stack.append(fn)
-
-            elif op == OpCode.CALL_FUNCTION:
-                args = [self.stack.pop() for _ in range(arg)]
-                args.reverse()
-                callee = self.stack.pop()
-
-                if isinstance(callee, VMFunction):
-                    new_locals = dict(callee.closure)
-                    for param_name, param_val in zip(callee.chunk.argnames, args):
-                        new_locals[param_name] = param_val
-                    new_frame = CallFrame(chunk=callee.chunk, ip=0, locals=new_locals)
-                    self.frames.append(new_frame)
-                elif callable(callee):
-                    res = callee(*args)
-                    self.stack.append(res)
+                    args = []
+                obj = pop()
+                self._ticks += 1
+                if self._ticks > _TIME_CHECK:
+                    self._tick()
+                fn = self._method(obj, name)
+                if fn is None:
+                    push(call_method(self, obj, name, args))
                 else:
-                    raise TypeError(f"'{type(callee).__name__}' object is not callable (line {inst.line})")
-
-            elif op == OpCode.RETURN_VALUE:
-                ret_val = self.stack.pop() if self.stack else None
-                self.frames.pop()
-                if self.frames:
-                    self.stack.append(ret_val)
+                    if type(fn) is _Plain:
+                        fn = fn.fn
+                    elif type(obj) in (StructValue, EnumValue):
+                        args.insert(0, obj)
+                    if type(fn) is Function:
+                        frame = self._push(fn, args)
+                        ready, stack, slots, ip = frame.ready, frame.stack, frame.slots, 0
+                        push, pop = stack.append, stack.pop
+                    else:
+                        push(self._call_native(fn, args))
+            elif op == 32:                                      # BINARY_MUL
+                b = pop()
+                stack[-1] = ops.arith(host, "*", stack[-1], b)
+            elif op == 33:                                      # BINARY_DIV
+                b = pop()
+                stack[-1] = ops.arith(host, "/", stack[-1], b)
+            elif op == 34:                                      # BINARY_MOD
+                b = pop()
+                stack[-1] = ops.arith(host, "%", stack[-1], b)
+            elif op == 35:                                      # BINARY_POW
+                b = pop()
+                stack[-1] = ops.arith(host, "**", stack[-1], b)
+            elif op == 70:                                      # LOAD_ATTR
+                stack[-1] = ops.get_field(stack[-1], arg)
+            elif op == 15:                                      # LOAD_CELL
+                value = slots[arg].value
+                if value is _MISSING:
+                    raise self._too_early(frame, arg)
+                push(value)
+            elif op == 16:                                      # STORE_CELL
+                slots[arg].value = pop()
+            elif op == 17:                                      # LOAD_FREE
+                value = frame.cells[arg].value
+                if value is _MISSING:
+                    raise AkashaRuntimeError(f"'{frame.code.free_names[arg]}' is used before it has a value",
+                                             kind="NameError")
+                push(value)
+            elif op == 18:                                      # STORE_FREE
+                frame.cells[arg].value = pop()
+            elif op == 94:                                      # PRINT_EXPR
+                if arg:
+                    args = stack[-arg:]
+                    del stack[-arg:]
+                    host.write(" ".join([show(a) for a in args]) + "\n")
                 else:
-                    return ret_val
+                    host.write("\n")
+                push(None)
+            elif op == 66:                                      # FORMAT_VALUE
+                stack[-1] = show(stack[-1]) if arg is None else _format(stack[-1], arg)
+            elif op == 67:                                      # BUILD_STRING
+                parts = stack[-arg:] if arg else []
+                if arg:
+                    del stack[-arg:]
+                host.reserve(sum(map(len, parts)))
+                push("".join(parts))
+            elif op == 64:                                      # STORE_SUBSCR
+                value, index, box = pop(), pop(), pop()
+                if type(box) is MapValue:
+                    host.reserve(1)
+                ops.set_index(box, index, value)
+            elif op == 71:                                      # STORE_ATTR
+                value = pop()
+                ops.set_field(pop(), arg, value)
+            elif op == 60:                                      # BUILD_LIST
+                host.reserve(arg)
+                items = stack[-arg:] if arg else []
+                if arg:
+                    del stack[-arg:]
+                push(items)
+            elif op == 61:                                      # BUILD_MAP
+                host.reserve(arg)
+                made = MapValue()
+                if arg:
+                    flat = stack[-2 * arg:]
+                    del stack[-2 * arg:]
+                    for i in range(0, len(flat), 2):
+                        made.set(flat[i], flat[i + 1])
+                push(made)
+            elif op == 62:                                      # BUILD_TUPLE
+                items = tuple(stack[-arg:]) if arg else ()
+                if arg:
+                    del stack[-arg:]
+                push(items)
+            elif op == 36:                                      # UNARY_NEGATIVE
+                stack[-1] = ops.negate(stack[-1])
+            elif op == 37:                                      # UNARY_NOT
+                stack[-1] = not truthy(stack[-1])
+            elif op == 38:                                      # TO_BOOL
+                stack[-1] = truthy(stack[-1])
+            elif op == 52:                                      # POP_JUMP_IF_TRUE
+                if truthy(pop()):
+                    ip = arg
+            elif op == 53:                                      # JUMP_IF_VALUE_OR_POP
+                value = stack[-1]
+                if value is None or value is LEDU:
+                    pop()
+                else:
+                    ip = arg
+            elif op == 40:                                      # CONTAINS
+                box = pop()
+                stack[-1] = ops.contains(stack[-1], box)
+            elif op == 41:                                      # BUILD_RANGE
+                end = pop()
+                stack[-1] = ops.make_range(stack[-1], end, arg == 1)
+            elif op == 80:                                      # GET_ITER
+                stack[-1] = ops.iterate(host, stack[-1])
+            elif op == 81:                                      # GET_PAIR_ITER
+                stack[-1] = ops.iterate_pairs(host, stack[-1])
+            elif op == 65:                                      # UNPACK
+                value = pop()
+                if arg < 0:
+                    value = list(value.values) if type(value) is EnumValue else [value.value]
+                    arg = -arg
+                stack.extend(reversed(ops.unpack(value, arg)))
+            elif op == 90:                                      # MAKE_FUNCTION
+                push(Function(arg, tuple(slots[i] if local else frame.cells[i] for local, i in arg.free),
+                              frame.globals))
+            elif op == 19:                                      # NEW_CELLS
+                for i in arg:
+                    slots[i] = Cell(_MISSING)
+            elif op == 20:                                      # WRAP_CELLS
+                for i in arg:
+                    slots[i] = Cell(slots[i])
+            elif op == 21:                                      # IS_SET
+                value = slots[arg]
+                push((value.value if type(value) is Cell else value) is not _MISSING)
+            elif op == 77:                                      # CHECK_TYPE
+                stack[-1] = ops.coerce(stack[-1], arg[0], arg[1])
+            elif op == 100:                                     # MATCH_VALUE
+                pattern = pop()
+                stack[-1] = _matches(stack[-1], pattern)
+            elif op == 101:                                     # MATCH_VARIANT
+                pattern = pop()
+                stack[-1] = _matches_variant(stack[-1], pattern, arg)
+            elif op == 2:                                       # DUP_TOP
+                push(stack[-1])
+            elif op == 3:                                       # DUP_TWO
+                stack.extend(stack[-2:])
+            elif op == 102:                                     # SETUP_TRY
+                frame.tries.append((arg, len(stack)))
+            elif op == 103:                                     # POP_TRY
+                frame.tries.pop()
+            elif op == 104:                                     # RAISE
+                value = pop()
+                if type(value) is ErrorValue:
+                    raise AkashaRuntimeError(value.message, kind=value.kind, value=value.value)
+                raise AkashaRuntimeError(show(value, 10_000), kind="Error", value=value)
+            elif op == 105:                                     # RERAISE
+                raise pop().cause
+            elif op == 106:                                     # IS_FAILURE
+                value = stack[-1]
+                stack[-1] = (type(value) is ResultValue and not value.ok) or value is LEDU
+            elif op == 107:                                     # UNWRAP
+                value = stack[-1]
+                if type(value) in (ResultValue, OptionValue):
+                    stack[-1] = call_method(self, value, "unwrap", [])
+            elif op == 78:                                      # MAKE_SECRET
+                stack[-1] = SecretValue(stack[-1])
+            elif op == 72:                                      # MAKE_STRUCT
+                push(StructType(arg[0], list(arg[1]), list(arg[2])))
+            elif op == 73:                                      # BUILD_STRUCT
+                values = stack[-len(arg):] if arg else []
+                if arg:
+                    del stack[-len(arg):]
+                stack[-1] = self._struct_literal(stack[-1], arg, values)
+            elif op == 74:                                      # MAKE_ENUM
+                push(EnumType(arg[0], dict(arg[1])))
+            elif op == 75:                                      # MAKE_TRAIT
+                name, required, defaults = arg
+                fns = stack[len(stack) - len(defaults):]
+                del stack[len(stack) - len(defaults):]
+                push(TraitType(name, list(required), dict(zip(defaults, fns))))
+            elif op == 76:                                      # MAKE_IMPL
+                fns = stack[len(stack) - len(arg):]
+                del stack[len(stack) - len(arg):]
+                trait = pop()
+                _implement(pop(), trait, dict(zip(arg, fns)))
+            elif op == 110:                                     # IMPORT
+                push(self._import(arg, frame.code.filename))
+            elif op == 111:                                     # LINE
+                if self.tracer:
+                    self.tracer(self, frame, arg)
+            else:
+                raise AkashaRuntimeError(f"This .akb file has an unknown instruction ({op})")
 
-        return self.stack[-1] if self.stack else None
+    # ── Helpers for single instructions ──────────────────────────────────────
 
-    def _invoke_callable(self, callee: Any, args: list[Any]) -> Any:
-        """Invoke a callable (VMFunction or Python function) inside the VM synchronously."""
-        if callable(callee) and not isinstance(callee, VMFunction):
-            return callee(*args)
+    def _too_early(self, frame: Frame, slot: int) -> AkashaRuntimeError:
+        name = next((n for n, s, *_ in frame.code.variables if s == slot), "This variable")
+        return AkashaRuntimeError(f"'{name}' is used before it has a value", kind="NameError")
 
-        if isinstance(callee, VMFunction):
-            sub_vm = AkashaVM(stdout=self.stdout)
-            sub_vm.globals = self.globals
-            new_locals = dict(callee.closure)
-            for param_name, param_val in zip(callee.chunk.argnames, args):
-                new_locals[param_name] = param_val
-            return sub_vm.execute(callee.chunk, initial_locals=new_locals)
+    def _method(self, obj: Any, name: str) -> Any:
+        """A method written in Akasha, or None if this is a built-in one."""
+        t = type(obj)
+        if t is StructValue:
+            found = obj.type.methods.get(name)
+            if found is None:
+                if name in obj.fields:                # a function stored in a field
+                    return _Plain(obj.fields[name])
+                raise AkashaRuntimeError(f"{obj.type.name} has no method '{name}'", kind="NameError",
+                                         suggestion=did_you_mean(name, obj.type.methods))
+            return found
+        if t is EnumValue:
+            found = obj.type.methods.get(name)
+            if found is None:
+                raise AkashaRuntimeError(f"{obj.type.name} has no method '{name}'", kind="NameError",
+                                         suggestion=did_you_mean(name, obj.type.methods))
+            return found
+        if t in (StructType, EnumType, ModuleValue):
+            return ops.get_field(obj, name)
+        return None
 
-        raise TypeError(f"Object '{callee}' is not callable")
+    def _struct_literal(self, type_: Any, names: tuple, values: list) -> StructValue:
+        if type(type_) is not StructType:
+            raise AkashaRuntimeError(f"{preview(type_, 30)} is not a rachana", kind="TypeError")
+        fields = dict(zip(names, values))
+        unknown = [n for n in names if n not in type_.fields]
+        if unknown:
+            raise AkashaRuntimeError(f"{type_.name} has no field '{unknown[0]}'", kind="NameError",
+                                     suggestion=did_you_mean(unknown[0], type_.fields))
+        missing = [n for n in type_.fields if n not in fields]
+        if missing:
+            raise AkashaRuntimeError(f"{type_.name} is missing {', '.join(missing)}", kind="TypeError")
+        return self._make_struct(type_, {n: fields[n] for n in type_.fields})
+
+    # ── Imports ──────────────────────────────────────────────────────────────
+
+    def _import(self, request: tuple, filename: str) -> Any:
+        name, wanted, is_path = request
+        module = None if is_path else modules.load(name)
+        if module is None and len(wanted) == 1 and wanted[0] in modules.MODULES:
+            # The first version of the language wrote this the other way round.
+            name, wanted = wanted[0], (name,)
+            module = modules.load(name)
+        if module is None:
+            module = self._import_file(name, filename)
+        if not wanted:
+            return module
+        found = []
+        for member in wanted:
+            if member not in module.members:
+                raise AkashaRuntimeError(f"Module '{name}' has no '{member}'", kind="NameError",
+                                         suggestion=did_you_mean(member, module.members))
+            found.append(module.members[member])
+        return found
+
+    def _import_file(self, name: str, importer: str) -> ModuleValue:
+        key = name if name.endswith((".akasha", ".aka")) else name + ".akasha"
+        code = self._bundle.get(key)
+        if code is None and self._loader is not None and self.host.allows_system:
+            code = self._loader(key, importer)
+        if code is None:
+            hint = did_you_mean(name, modules.MODULES) or \
+                f"Built-in modules: {', '.join(sorted(modules.MODULES))}"
+            raise AkashaRuntimeError(f"Module '{name}' was not found", suggestion=hint, kind="ImportError")
+        where = code.filename
+        if where in self._modules:
+            return self._modules[where]
+        if where in self._loading:
+            raise AkashaRuntimeError(f"'{name}' and this file import each other", kind="ImportError")
+        self._loading.append(where)
+        self._bundle.update(code.modules)
+        members: dict[str, Any] = {}
+        try:
+            self._run_function(Function(code, (), members), [])
+        finally:
+            self._loading.pop()
+        shown = {n: members[n] for n in code.exports if n in members} if code.exports else members
+        module = ModuleValue(name.rsplit("/", 1)[-1].split(".")[0], shown)
+        self._modules[where] = module
+        return module
+
+
+class _Plain:
+    """Marks a callable that must not receive the object as its first argument."""
+    __slots__ = ("fn",)
+
+    def __init__(self, fn: Any) -> None:
+        self.fn = fn
+
+
+def _user_methods(v: Any) -> dict:
+    return v.type.methods if type(v) in (StructValue, EnumValue) else {}
+
+
+def _format(v: Any, spec: str) -> str:
+    if type(v) not in (int, float, str):
+        v = show(v)
+    try:
+        return format(v, spec)
+    except (ValueError, OverflowError):
+        raise AkashaRuntimeError(f"The format ':{spec}' does not work with {type_name(v)}",
+                                 kind="TypeError") from None
+
+
+def _matches(value: Any, pattern: Any) -> bool:
+    t = type(pattern)
+    if t is RangeValue:
+        return ops.contains(value, pattern) if type(value) in (int, float) else equal(value, pattern)
+    if t in (StructType, EnumType):
+        return type(value) in (StructValue, EnumValue) and value.type is pattern
+    if t is Builtin and pattern.name[0].isupper():        # sthithi Sankhya => ...
+        return type_name(value) == pattern.name
+    return equal(value, pattern)
+
+
+def _matches_variant(value: Any, pattern: Any, count: int) -> bool:
+    if type(pattern) is VariantMaker:
+        if pattern.count != count:
+            raise AkashaRuntimeError(f"{pattern.type.name}.{pattern.variant} holds {pattern.count} value(s), "
+                                     f"but this pattern names {count}", kind="TypeError")
+        return type(value) is EnumValue and value.type is pattern.type and value.variant == pattern.variant
+    if type(pattern) is Builtin:
+        if type(value) is ResultValue:
+            return pattern.name == ("Sari" if value.ok else "Tappu")
+        return type(value) is OptionValue and value.has and pattern.name == "Undu"
+    raise AkashaRuntimeError(f"{preview(pattern, 30)} cannot be used as a pattern", kind="TypeError")
+
+
+def _implement(type_: Any, trait: Any, methods: dict[str, Any]) -> None:
+    if type(type_) not in (StructType, EnumType):
+        raise AkashaRuntimeError(f"adugu needs a rachana or vishayam, not {type_name(type_)}", kind="TypeError")
+    if trait is not None:
+        if type(trait) is not TraitType:
+            raise AkashaRuntimeError(f"{preview(trait, 30)} is not a nerpu", kind="TypeError")
+        missing = [n for n in trait.required if n not in methods and n not in type_.methods]
+        if missing:
+            raise AkashaRuntimeError(f"{type_.name} must have {', '.join(m + '()' for m in missing)} "
+                                     f"to be a {trait.name}", kind="TypeError")
+        for name, fn in trait.defaults.items():
+            type_.methods.setdefault(name, fn)
+        type_.traits.add(trait.name)
+    type_.methods.update(methods)

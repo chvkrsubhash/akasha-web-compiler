@@ -224,7 +224,7 @@ class FunctionDecl(Node):
     name:        str
     params:      list[Param]
     return_type: Optional[TypeAnnotation]
-    body:        Block
+    body:        Optional[Block]     # None: a signature inside a nerpu
     is_async:    bool = False
 
 @dataclass
@@ -252,6 +252,7 @@ class ForEachStmt(Node):
     var:      str
     iterable: Node
     body:     Block
+    var2:     Optional[str] = None   # prathi key, value lo map
 
 @dataclass
 class LoopStmt(Node):
@@ -273,6 +274,8 @@ class MatchArm(Node):
     """sthithi pattern => expr_or_block"""
     pattern:  Node           # a literal, wildcard, or enum pattern
     body:     Node           # expression or Block
+    more:     list[Node] = field(default_factory=list)   # sthithi 1, 2, 3 => ...
+    guard:    Optional[Node] = None                      # sthithi _ okavela cond => ...
 
 @dataclass
 class MatchStmt(Node):
@@ -286,6 +289,8 @@ class ImportStmt(Node):
     """digumathi module [vethuku name]"""
     module: str
     name:   Optional[str]    # specific import, or None for whole module
+    names:  list[str] = field(default_factory=list)   # digumathi a, b vethuku m
+    is_path: bool = False                             # digumathi "file.akasha"
 
 @dataclass
 class ExportStmt(Node):
@@ -332,3 +337,58 @@ class UnsafeBlock(Node):
 class PropagateError(Node):
     """expr?  — propagate error upward"""
     expr: Node
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# v0.2 ADDITIONS
+# ══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class FormattedValue(Node):
+    """{expr:spec} inside an f-string"""
+    expr: Node
+    spec: str
+
+@dataclass
+class FieldAssignment(Node):
+    """obj.field = value"""
+    obj:   Node
+    field: str
+    value: Node
+
+@dataclass
+class AugAssign(Node):
+    """target += value  (also -=, *=, /=, %=)"""
+    target:   Node          # Identifier, Index or FieldAccess
+    operator: str
+    value:    Node
+
+@dataclass
+class DestructureDecl(Node):
+    """viluva a, b = pair"""
+    names: list[str]
+    value: Node
+
+@dataclass
+class TryStmt(Node):
+    """prayathninchu { } pattuko e { } vidudala { }"""
+    body:         Block
+    catch_name:   Optional[str]
+    catch_block:  Optional[Block]
+    finally_block: Optional[Block]
+
+@dataclass
+class ThrowStmt(Node):
+    """tappu expr"""
+    value: Node
+
+@dataclass
+class Wildcard(Node):
+    """_ in a match pattern"""
+    pass
+
+@dataclass
+class VariantPattern(Node):
+    """Shape.Circle(r)  or  Sari(x)  in a match pattern"""
+    callee: Node
+    names:  list[str]

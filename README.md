@@ -1,87 +1,19 @@
-# Akasha Online Compiler — Vercel Deployment
+# Akasha online compiler
 
-Standalone deployment directory for hosting the **Akasha Online Compiler** on [Vercel](https://vercel.com).
+Write and run [Akasha](https://github.com/chvkrsubhash/akasha-pc-) in the browser.
 
----
+Programs run on the server in a sandbox. They cannot reach files, environment variables or the network, and they
+stop after 5 seconds, 100,000 characters of output, or too much memory.
 
-## Directory Structure
+## Put it online
 
-```
-akasha-web/
-├── api/
-│   ├── index.py        # Python Serverless API (/api/run, /api/examples, /api/check)
-│   └── akasha/         # Self-contained Akasha Compiler & Runtime package
-├── public/             # Static Web Assets (Programiz-Style Compiler UI)
-│   ├── index.html
-│   ├── style.css
-│   └── app.js
-├── vercel.json         # Vercel Serverless Routing Config
-├── requirements.txt    # Python requirements
-└── README.md           # Deployment Guide
-```
+Import this repository in Vercel and deploy. There is nothing to configure and no environment variable to set.
+To keep one visitor from using up your plan, add a rate limit for `/api/*` under Firewall in the Vercel project.
 
----
+## Change it
 
-## How to Deploy to Vercel
+`api/akasha` and `public` are copies. Change them in `akasha-pc-`, then run this there:
 
-### Method 1: Using Vercel CLI (Fastest)
+    python tools/sync_web.py ../akasha-web-compiler
 
-1. Open your terminal in this directory:
-   ```bash
-   cd akasha-web
-   ```
-
-2. Run `vercel`:
-   ```bash
-   npx vercel
-   ```
-
-3. Follow the CLI prompts:
-   - `Set up and deploy?` → **Y**
-   - `Which scope?` → Select your Vercel account
-   - `Link to existing project?` → **N**
-   - `Project name?` → **akasha-compiler** (or your choice)
-   - `In which directory is your code located?` → **./**
-
-4. Deploy to Production:
-   ```bash
-   npx vercel --prod
-   ```
-
-Your compiler will be live at `https://akasha-compiler.vercel.app`!
-
----
-
-### Method 2: Deploy via GitHub + Vercel Dashboard
-
-1. Push this `akasha-web` directory to a new GitHub repository:
-   ```bash
-   cd akasha-web
-   git init
-   git add .
-   git commit -m "Initial Akasha Web Compiler"
-   git branch -M main
-   git remote add origin https://github.com/<your-username>/akasha-web.git
-   git push -u origin main
-   ```
-
-2. Go to **[vercel.com/new](https://vercel.com/new)**.
-3. Import your `akasha-web` repository.
-4. Click **Deploy**. Vercel will automatically build and serve the app!
-
----
-
-## Local Testing Before Deploy
-
-You can test the serverless function locally with Vercel CLI:
-
-```bash
-cd akasha-web
-npx vercel dev
-```
-
-Or run Python's built-in server:
-
-```bash
-python -m http.server 8000 --directory public
-```
+To try it on your own computer, run `python akasha.py web` in `akasha-pc-`.

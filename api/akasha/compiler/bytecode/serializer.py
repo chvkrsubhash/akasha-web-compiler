@@ -1,136 +1,207 @@
 """
-Akasha Bytecode — CodeChunk and Binary Serialization (.akb)
-============================================================
+Reading and writing .akb files, and showing bytecode as text.
 
-Manages bytecode chunks, disassembly, and binary file I/O.
+An .akb file is a short header followed by JSON. Loading one only ever builds
+numbers, text and Code objects, and every instruction is checked before it runs,
+so opening a file from someone else cannot run anything except Akasha code.
+
+(The first version stored Python pickles, which can run any Python code when
+opened. Those files are refused; compile the source again.)
 """
 
 from __future__ import annotations
-import pickle
+import json
 import struct
-import io
-from dataclasses import dataclass, field
+import zlib
+from pathlib import Path
 from typing import Any
-from .opcodes import OpCode, Instruction, CMP_SYMBOLS
 
-MAGIC_HEADER = b"AKB\x01\x00\x00\x00"
+from .opcodes import (
+    CMP_SYMBOLS, JUMPS, USES_CONSTANT, USES_COUNT, USES_FREE, USES_NAME, USES_SLOT,
+    Code, Instruction, OpCode,
+)
 
-
-@dataclass
-class CodeChunk:
-    """A compiled unit of bytecode (e.g. top-level module or a function body)."""
-    name: str = "<module>"
-    filename: str = "<unknown>"
-    argnames: list[str] = field(default_factory=list)
-    constants: list[Any] = field(default_factory=list)
-    names: list[str] = field(default_factory=list)
-    instructions: list[Instruction] = field(default_factory=list)
-
-    def add_constant(self, value: Any) -> int:
-        # Check if constant already exists (for ints, floats, strings, bools, None)
-        for i, c in enumerate(self.constants):
-            if type(c) is type(value) and c == value:
-                return i
-        self.constants.append(value)
-        return len(self.constants) - 1
-
-    def add_name(self, name: str) -> int:
-        for i, n in enumerate(self.names):
-            if n == name:
-                return i
-        self.names.append(name)
-        return len(self.names) - 1
-
-    def emit(self, opcode: OpCode, arg: int = 0, argval: Any = None, line: int = 0, col: int = 0) -> int:
-        idx = len(self.instructions)
-        self.instructions.append(Instruction(opcode, arg, argval, line, col))
-        return idx
-
-    def patch_jump(self, instruction_index: int, target_index: int) -> None:
-        """Patch a jump instruction's target destination."""
-        self.instructions[instruction_index].arg = target_index
-        self.instructions[instruction_index].argval = f"to {target_index}"
+MAGIC = b"AKB\x01\x00"
+FORMAT = 2
+MAX_FILE = 64 * 1024 * 1024
 
 
-def disassemble(chunk: CodeChunk, indent: str = "") -> str:
-    """Produce human-readable disassembly text for a code chunk."""
-    lines: list[str] = []
-    lines.append(f"{indent}Disassembly of {chunk.name} ({chunk.filename}):")
-    if chunk.argnames:
-        lines.append(f"{indent}  Arguments: {', '.join(chunk.argnames)}")
-    if chunk.constants:
-        lines.append(f"{indent}  Constants: {chunk.constants}")
-    if chunk.names:
-        lines.append(f"{indent}  Names:     {chunk.names}")
-    lines.append(f"{indent}  Instructions:")
-
-    for idx, inst in enumerate(chunk.instructions):
-        line_info = f"{inst.line:>4}" if inst.line else "    "
-        op_name = inst.opcode.name
-        arg_str = ""
-        extra = ""
-
-        if inst.opcode == OpCode.LOAD_CONST:
-            val = chunk.constants[inst.arg] if 0 <= inst.arg < len(chunk.constants) else None
-            extra = f" ({val!r})"
-            arg_str = f"{inst.arg}"
-        elif inst.opcode in (OpCode.LOAD_NAME, OpCode.STORE_NAME, OpCode.LOAD_GLOBAL, OpCode.STORE_GLOBAL):
-            name = chunk.names[inst.arg] if 0 <= inst.arg < len(chunk.names) else "?"
-            extra = f" ({name})"
-            arg_str = f"{inst.arg}"
-        elif inst.opcode == OpCode.COMPARE_OP:
-            symbol = CMP_SYMBOLS[inst.arg] if 0 <= inst.arg < len(CMP_SYMBOLS) else "?"
-            extra = f" ({symbol})"
-            arg_str = f"{inst.arg}"
-        elif inst.opcode in (OpCode.POP_JUMP_IF_FALSE, OpCode.POP_JUMP_IF_TRUE, OpCode.JUMP_ABSOLUTE, OpCode.FOR_ITER):
-            extra = f" (to {inst.arg})"
-            arg_str = f"{inst.arg}"
-        elif inst.arg != 0:
-            arg_str = f"{inst.arg}"
-
-        lines.append(f"{indent}  {line_info}  {idx:>4}  {op_name:<22} {arg_str:>4}{extra}")
-
-    # Also disassemble nested function constants
-    for c in chunk.constants:
-        if isinstance(c, CodeChunk):
-            lines.append("")
-            lines.append(disassemble(c, indent=indent + "    "))
-
-    return "\n".join(lines)
+class BytecodeError(ValueError):
+    """The file is damaged, too old, or not an .akb file."""
 
 
-def serialize_to_bytes(chunk: CodeChunk) -> bytes:
-    """Serialize a CodeChunk into a binary byte string."""
-    buf = io.BytesIO()
-    buf.write(MAGIC_HEADER)
-    payload = pickle.dumps(chunk, protocol=5)
-    buf.write(struct.pack("<I", len(payload)))
-    buf.write(payload)
-    return buf.getvalue()
+# ── Values ───────────────────────────────────────────────────────────────────
+
+def _pack(v: Any) -> Any:
+    if v is None or type(v) in (bool, str):
+        return v
+    if type(v) is int:
+        return {"i": str(v)} if abs(v) > 2 ** 53 else v
+    if type(v) is float:
+        return {"f": repr(v)}
+    if type(v) is tuple:
+        return {"t": [_pack(x) for x in v]}
+    if type(v) is Code:
+        return {"c": _pack_code(v)}
+    raise BytecodeError(f"Cannot store a {type(v).__name__} in an .akb file")
 
 
-def deserialize_from_bytes(data: bytes) -> CodeChunk:
-    """Deserialize a binary byte string into a CodeChunk."""
-    if not data.startswith(MAGIC_HEADER):
-        raise ValueError("Invalid Akasha bytecode file: missing or invalid magic header")
-    header_len = len(MAGIC_HEADER)
-    payload_len = struct.unpack("<I", data[header_len:header_len + 4])[0]
-    payload = data[header_len + 4: header_len + 4 + payload_len]
-    chunk = pickle.loads(payload)
-    if not isinstance(chunk, CodeChunk):
-        raise TypeError("Deserialized object is not an Akasha CodeChunk")
-    return chunk
+def _unpack(v: Any, depth: int) -> Any:
+    if v is None or type(v) in (bool, str, int):
+        return v
+    if type(v) is dict and len(v) == 1:
+        (tag, inner), = v.items()
+        if tag == "i":
+            if type(inner) is str and len(inner) < 2_000_000:
+                return int(inner)
+        elif tag == "f":
+            return float(inner)
+        elif tag == "t" and type(inner) is list:
+            return tuple(_unpack(x, depth + 1) for x in inner)
+        elif tag == "c":
+            return _unpack_code(inner, depth + 1)
+    raise BytecodeError("Damaged constant")
 
 
-def save_bytecode_file(chunk: CodeChunk, filepath: str) -> None:
-    """Save compiled bytecode to a .akb file on disk."""
-    data = serialize_to_bytes(chunk)
-    with open(filepath, "wb") as f:
-        f.write(data)
+def _pack_code(code: Code) -> dict:
+    return {
+        "name": code.name, "file": code.filename, "line": code.line,
+        "code": [[int(i.opcode), i.arg, i.line, i.col] for i in code.instructions],
+        "constants": [_pack(c) for c in code.constants],
+        "names": code.names, "params": code.params, "required": code.required,
+        "slots": code.slots, "free": [[int(a), b] for a, b in code.free],
+        "free_names": code.free_names, "variables": [list(v) for v in code.variables],
+        "exports": code.exports,
+        "modules": {k: _pack_code(m) for k, m in code.modules.items()},
+    }
 
 
-def load_bytecode_file(filepath: str) -> CodeChunk:
-    """Load compiled bytecode from a .akb file on disk."""
-    with open(filepath, "rb") as f:
-        data = f.read()
-    return deserialize_from_bytes(data)
+def _unpack_code(d: Any, depth: int = 0) -> Code:
+    if depth > 200:
+        raise BytecodeError("Nested too deeply")
+    code = Code(
+        name=str(d["name"]) or "?", filename=str(d["file"]), line=int(d["line"]),
+        instructions=[Instruction(OpCode(op), arg, int(line), int(col)) for op, arg, line, col in d["code"]],
+        constants=[_unpack(c, depth) for c in d["constants"]],
+        names=[str(n) for n in d["names"]], params=[str(p) for p in d["params"]],
+        required=int(d["required"]), slots=int(d["slots"]),
+        free=[(bool(a), int(b)) for a, b in d["free"]],
+        free_names=[str(n) for n in d["free_names"]],
+        variables=[(str(n), int(s), int(a), int(b)) for n, s, a, b in d["variables"]],
+        exports=[str(n) for n in d["exports"]],
+        modules={str(k): _unpack_code(m, depth + 1) for k, m in d["modules"].items()},
+    )
+    _verify(code)
+    return code
+
+
+def _verify(code: Code) -> None:
+    """Refuse instructions that point outside the function they belong to."""
+    if not code.instructions or not 0 <= code.slots <= 100_000 or len(code.params) > code.slots \
+            or not 0 <= code.required <= len(code.params):
+        raise BytecodeError("Damaged function")
+    for ins in code.instructions:
+        op, arg = ins.opcode, ins.arg
+        if type(arg) is not int:
+            raise BytecodeError("Damaged instruction")
+        limit = (len(code.instructions) if op in JUMPS else
+                 len(code.constants) if op in USES_CONSTANT else
+                 len(code.names) if op in USES_NAME else
+                 code.slots if op in USES_SLOT else
+                 len(code.free) if op in USES_FREE else
+                 len(CMP_SYMBOLS) if op is OpCode.COMPARE_OP else
+                 1_000_000 if op in USES_COUNT else 2)
+        if not (0 <= arg < limit or (op is OpCode.UNPACK and -limit < arg < 0)):
+            raise BytecodeError("Damaged instruction")
+    if code.instructions[-1].opcode not in (OpCode.RETURN_VALUE, OpCode.JUMP_ABSOLUTE,
+                                            OpCode.RAISE, OpCode.RERAISE):
+        raise BytecodeError("The program has no end")
+
+
+# ── Files ────────────────────────────────────────────────────────────────────
+
+def serialize_to_bytes(code: Code) -> bytes:
+    body = json.dumps(_pack_code(code), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return MAGIC + bytes([FORMAT]) + struct.pack("<II", len(body), zlib.crc32(body)) + body
+
+
+def deserialize_from_bytes(data: bytes) -> Code:
+    if not data.startswith(MAGIC):
+        raise BytecodeError("This is not an .akb file")
+    head = len(MAGIC) + 1
+    if len(data) < head + 8 or data[len(MAGIC)] != FORMAT:
+        raise BytecodeError("This .akb file was made by another version of Akasha. "
+                            "Compile the .akasha source again with akashac")
+    size, check = struct.unpack("<II", data[head:head + 8])
+    body = data[head + 8:]
+    if len(body) != size or size > MAX_FILE or zlib.crc32(body) != check:
+        raise BytecodeError("This .akb file is damaged. Compile the source again")
+    try:
+        return _unpack_code(json.loads(body))
+    except BytecodeError:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as e:
+        raise BytecodeError(f"This .akb file is damaged ({type(e).__name__})") from None
+
+
+def save_bytecode_file(code: Code, filepath: str) -> None:
+    Path(filepath).write_bytes(serialize_to_bytes(code))
+
+
+def load_bytecode_file(filepath: str) -> Code:
+    return deserialize_from_bytes(Path(filepath).read_bytes())
+
+
+# ── Reading bytecode ─────────────────────────────────────────────────────────
+
+def describe(code: Code) -> list[dict]:
+    """Every function in the program, with its instructions in readable form."""
+    listing = [{
+        "name": code.name, "line": code.line, "params": code.params,
+        "instructions": [{"at": i, "op": ins.opcode.name, "arg": _describe_arg(code, ins),
+                          "line": ins.line} for i, ins in enumerate(code.instructions)],
+    }]
+    for c in code.constants:
+        if type(c) is Code:
+            listing += describe(c)
+    return listing
+
+
+def _describe_arg(code: Code, ins: Instruction) -> str:
+    op, arg = ins.opcode, ins.arg
+    if op in JUMPS:
+        return f"to {arg}"
+    if op in USES_CONSTANT:
+        v = code.constants[arg]
+        if type(v) is Code:
+            return v.name
+        if op is OpCode.LOAD_CONST:
+            text = {None: "shunyam", True: "nijam", False: "abaddham"}.get(v, None) \
+                if v is None or type(v) is bool else repr(v)
+            return text if len(text) <= 60 else text[:57] + "..."
+        if op is OpCode.CALL_METHOD:
+            return f"{v[0]}, {v[1]}"
+        return "" if v is None else str(v)
+    if op in USES_NAME:
+        return code.names[arg]
+    if op in USES_SLOT:
+        return next((n for n, s, *_ in code.variables if s == arg), f"temp {arg}")
+    if op in USES_FREE:
+        return code.free_names[arg]
+    if op is OpCode.COMPARE_OP:
+        return CMP_SYMBOLS[arg]
+    return str(arg) if op in USES_COUNT else ""
+
+
+def disassemble(code: Code) -> str:
+    out = []
+    for fn in describe(code):
+        title = fn["name"] if fn["name"].startswith("<") else f"karyam {fn['name']}"
+        out.append(f"{title}({', '.join(fn['params'])})" if fn["name"] != "<module>" else "<module>")
+        last = None
+        for ins in fn["instructions"]:
+            line = "" if ins["line"] == last else ins["line"]
+            last = ins["line"]
+            out.append(f"  {line!s:>4}  {ins['at']:>4}  {ins['op']:<22} {ins['arg']}".rstrip())
+        out.append("")
+    return "\n".join(out)

@@ -15,7 +15,11 @@ Design:
 
 from __future__ import annotations
 from typing import List
+import unicodedata
 from .token import Token, TokenKind, KEYWORDS
+
+
+DIGITS = frozenset("0123456789")
 
 
 class LexerError(Exception):
@@ -24,10 +28,21 @@ class LexerError(Exception):
     def __init__(self, message: str, line: int, col: int) -> None:
         self.line = line
         self.col  = col
+        self.message = message
         super().__init__(
             f"\nLexer Error at line {line}, col {col}:\n"
             f"  {message}\n"
         )
+
+
+def _is_name_start(ch: str) -> bool:
+    return ch == "_" or ch.isalpha()
+
+
+def _is_name_part(ch: str) -> bool:
+    """Letters, digits, and the vowel signs that Telugu names are written with."""
+    return ch == "_" or ch.isalnum() or unicodedata.category(ch) in ("Mn", "Mc") \
+        or ch in ("\u200c", "\u200d")
 
 
 class Lexer:
@@ -39,12 +54,13 @@ class Lexer:
         tokens = lexer.tokenize()
     """
 
-    def __init__(self, source: str, filename: str = "<stdin>") -> None:
-        self._src      = source
+    def __init__(self, source: str, filename: str = "<stdin>",
+                 line: int = 1, col: int = 1) -> None:
+        self._src      = source.removeprefix("\ufeff")
         self._filename = filename
         self._pos      = 0          # current character index
-        self._line     = 1
-        self._col      = 1
+        self._line     = line
+        self._col      = col
         self._tokens: List[Token] = []
 
     # ── Public API ───────────────────────────────────────────────────────────
@@ -91,7 +107,7 @@ class Lexer:
         return False
 
     def _make_token(self, kind: TokenKind, value: str, line: int, col: int) -> Token:
-        return Token(kind, value, line, col)
+        return Token(kind, value, line, col, self._line, self._col)
 
     # ── Whitespace & Comments ────────────────────────────────────────────────
 
@@ -105,15 +121,19 @@ class Lexer:
 
             # Multi-line comment: --- ... ---
             elif ch == "-" and self._peek(1) == "-" and self._peek(2) == "-":
+                start_line, start_col = self._line, self._col
                 self._advance(); self._advance(); self._advance()  # consume ---
                 while not self._at_end():
                     if self._peek() == "-" and self._peek(1) == "-" and self._peek(2) == "-":
                         self._advance(); self._advance(); self._advance()
                         break
                     self._advance()
+                else:
+                    raise LexerError("Block comment '---' is never closed",
+                                     start_line, start_col)
 
-            # Single-line comment: -- ...
-            elif ch == "-" and self._peek(1) == "-":
+            # Single-line comment: -- ...  or  // ...
+            elif (ch == "-" and self._peek(1) == "-") or (ch == "/" and self._peek(1) == "/"):
                 while not self._at_end() and self._peek() != "\n":
                     self._advance()
 
@@ -135,11 +155,11 @@ class Lexer:
             return self._lex_string(ch, line, col)
 
         # ── Numbers ───────────────────────────────────────────────────────
-        if ch.isdigit() or (ch == "0" and self._peek() in ("x", "X")):
+        if ch in "0123456789":
             return self._lex_number(ch, line, col)
 
         # ── Identifiers & Keywords ────────────────────────────────────────
-        if ch.isalpha() or ch == "_":
+        if _is_name_start(ch):
             return self._lex_ident_or_keyword(ch, line, col)
 
         # ── Operators & Delimiters ────────────────────────────────────────
@@ -174,10 +194,12 @@ class Lexer:
             elif ch == "}":
                 depth -= 1
                 buf.append(ch)
-            elif ch == quote and depth == 0:
+            elif ch == quote and depth <= 0:
                 return self._make_token(TokenKind.FSTRING, "".join(buf), line, col)
             elif ch == "\\":
                 buf.append("\\")
+                if self._at_end():
+                    raise LexerError("Unterminated f-string", line, col)
                 buf.append(self._advance())
             else:
                 buf.append(ch)
@@ -201,26 +223,32 @@ class Lexer:
         # Hex literal: 0x...
         if first == "0" and self._peek() in ("x", "X"):
             buf.append(self._advance())  # 'x'
-            while self._peek().isdigit() or self._peek().lower() in "abcdef":
+            while self._peek() in "0123456789abcdefABCDEF_":
                 buf.append(self._advance())
+            if len(buf) == 2:
+                raise LexerError("Expected hexadecimal digits after '0x'", line, col)
             return self._make_token(TokenKind.INTEGER, "".join(buf), line, col)
 
         # Decimal integer or float
-        while self._peek().isdigit() or self._peek() == "_":
+        while self._peek() in DIGITS or self._peek() == "_":
             buf.append(self._advance())
 
-        # Float
-        if self._peek() == "." and self._peek(1).isdigit():
+        # Fraction and scientific notation: 3.14, 2.5e-3, 1e9
+        is_float = False
+        if self._peek() == "." and self._peek(1) in DIGITS:
+            is_float = True
             buf.append(self._advance())  # '.'
-            while self._peek().isdigit() or self._peek() == "_":
+            while self._peek() in DIGITS or self._peek() == "_":
                 buf.append(self._advance())
-            # Scientific notation
-            if self._peek() in ("e", "E"):
+        if self._peek() in ("e", "E") and (
+                self._peek(1) in DIGITS
+                or (self._peek(1) in ("+", "-") and self._peek(2) in DIGITS)):
+            is_float = True
+            buf.append(self._advance())
+            buf.append(self._advance())
+            while self._peek() in DIGITS:
                 buf.append(self._advance())
-                if self._peek() in ("+", "-"):
-                    buf.append(self._advance())
-                while self._peek().isdigit():
-                    buf.append(self._advance())
+        if is_float:
             return self._make_token(TokenKind.FLOAT, "".join(buf), line, col)
 
         return self._make_token(TokenKind.INTEGER, "".join(buf), line, col)
@@ -229,7 +257,7 @@ class Lexer:
 
     def _lex_ident_or_keyword(self, first: str, line: int, col: int) -> Token:
         buf = [first]
-        while self._peek().isalnum() or self._peek() == "_":
+        while not self._at_end() and _is_name_part(self._peek()):
             buf.append(self._advance())
         word = "".join(buf)
 
@@ -255,8 +283,14 @@ class Lexer:
             case ",": return tok(TokenKind.COMMA,     ",")
             case ":": return tok(TokenKind.COLON,     ":")
             case ";": return tok(TokenKind.SEMICOLON, ";")
-            case "%": return tok(TokenKind.PERCENT,   "%")
-            case "?": return tok(TokenKind.QUESTION,  "?")
+            case "%":
+                if self._match("="):
+                    return tok(TokenKind.PERCENT_EQ, "%=")
+                return tok(TokenKind.PERCENT, "%")
+            case "?":
+                if self._match("?"):
+                    return tok(TokenKind.COALESCE, "??")
+                return tok(TokenKind.QUESTION, "?")
             case "&":
                 if self._match("&"):
                     return tok(TokenKind.AND_AND, "&&")
@@ -265,8 +299,13 @@ class Lexer:
                 if self._match("|"):
                     return tok(TokenKind.OR_OR, "||")
                 raise LexerError(f"Unexpected character '|'. Did you mean '||'?", line, col)
-            case "+": return tok(TokenKind.PLUS,  "+")
+            case "+":
+                if self._match("="):
+                    return tok(TokenKind.PLUS_EQ, "+=")
+                return tok(TokenKind.PLUS, "+")
             case "-":
+                if self._match("="):
+                    return tok(TokenKind.MINUS_EQ, "-=")
                 if self._match(">"):
                     return tok(TokenKind.THIN_ARROW, "->")
                 # Note: '--' comments handled in skip_whitespace, so '-' alone is MINUS
@@ -274,8 +313,13 @@ class Lexer:
             case "*":
                 if self._match("*"):
                     return tok(TokenKind.STAR_STAR, "**")
+                if self._match("="):
+                    return tok(TokenKind.STAR_EQ, "*=")
                 return tok(TokenKind.STAR, "*")
-            case "/": return tok(TokenKind.SLASH, "/")
+            case "/":
+                if self._match("="):
+                    return tok(TokenKind.SLASH_EQ, "/=")
+                return tok(TokenKind.SLASH, "/")
             case "!":
                 if self._match("="):
                     return tok(TokenKind.BANG_EQ, "!=")
@@ -296,6 +340,8 @@ class Lexer:
                 return tok(TokenKind.GT, ">")
             case ".":
                 if self._match("."):
+                    if self._match("="):
+                        return tok(TokenKind.DOT_DOT_EQ, "..=")
                     return tok(TokenKind.DOT_DOT, "..")
                 return tok(TokenKind.DOT, ".")
             case _:

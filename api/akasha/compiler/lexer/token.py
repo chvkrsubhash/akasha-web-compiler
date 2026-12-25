@@ -12,7 +12,7 @@ Each Token carries:
 
 from __future__ import annotations
 from enum import Enum, auto
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 class TokenKind(Enum):
@@ -107,6 +107,8 @@ class TokenKind(Enum):
     # Range keyword
     LO          = auto()   # in  (prathi x lo ...)
     KI          = auto()   # to  (range to)
+    LEDA        = auto()   # or
+    KAADU       = auto()   # not
 
     # ── Operators ────────────────────────────────────────────────────────────
     PLUS        = auto()   # +
@@ -116,6 +118,11 @@ class TokenKind(Enum):
     PERCENT     = auto()   # %
     STAR_STAR   = auto()   # **  (power)
     EQ          = auto()   # =
+    PLUS_EQ     = auto()   # +=
+    MINUS_EQ    = auto()   # -=
+    STAR_EQ     = auto()   # *=
+    SLASH_EQ    = auto()   # /=
+    PERCENT_EQ  = auto()   # %=
     EQ_EQ       = auto()   # ==
     BANG_EQ     = auto()   # !=
     LT          = auto()   # <
@@ -129,7 +136,9 @@ class TokenKind(Enum):
     ARROW       = auto()   # =>  (match arm / closure)
     THIN_ARROW  = auto()   # ->  (return type)
     DOT         = auto()   # .
-    DOT_DOT     = auto()   # ..  (range)
+    DOT_DOT     = auto()   # ..  (range, end excluded)
+    DOT_DOT_EQ  = auto()   # ..= (range, end included)
+    COALESCE    = auto()   # ??  (use the right side when the left is shunyam)
     AMP         = auto()   # &   (borrow)
 
     # ── Delimiters ───────────────────────────────────────────────────────────
@@ -230,6 +239,8 @@ KEYWORDS: dict[str, TokenKind] = {
     # Range / iteration helpers
     "lo":            TokenKind.LO,
     "ki":            TokenKind.KI,
+    "leda":          TokenKind.LEDA,
+    "kaadu":         TokenKind.KAADU,
 }
 
 
@@ -240,6 +251,8 @@ class Token:
     value: str
     line:  int
     col:   int
+    end_line: int = field(default=0, compare=False)
+    end_col:  int = field(default=0, compare=False)
 
     def __repr__(self) -> str:
         return f"Token({self.kind.name}, {self.value!r}, {self.line}:{self.col})"
